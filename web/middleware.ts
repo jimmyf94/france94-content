@@ -1,11 +1,13 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
 import { isEmailAllowlisted } from '@/lib/auth-allowlist';
+import { hasContentAppAccess } from '@/lib/auth-app-access';
 import { createSupabaseMiddlewareClient } from '@/lib/supabase-ssr';
 
-function loginRedirect(req: NextRequest, path: string): NextResponse {
+function loginRedirect(req: NextRequest, path: string, error?: string): NextResponse {
   const u = new URL('/login', req.url);
   u.searchParams.set('next', path);
+  if (error) u.searchParams.set('error', error);
   return NextResponse.redirect(u);
 }
 
@@ -23,6 +25,19 @@ export async function middleware(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     return loginRedirect(req, path);
+  }
+
+  if (!hasContentAppAccess(user)) {
+    if (path.startsWith('/api/')) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+    await supabase.auth.signOut();
+    const redirect = loginRedirect(req, path, 'no_app_access');
+    // Carry the sign-out cookie changes (written to `res`) onto the redirect.
+    for (const cookie of res.cookies.getAll()) {
+      redirect.cookies.set(cookie);
+    }
+    return redirect;
   }
 
   return res;

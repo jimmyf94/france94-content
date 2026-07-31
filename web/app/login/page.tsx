@@ -15,9 +15,11 @@ function LoginForm() {
   const errorMessage =
     error === 'not_allowed'
       ? 'This Google account is not authorized for FR94.'
-      : error === 'auth_failed'
-        ? 'Sign-in failed. Please try again.'
-        : null;
+      : error === 'no_app_access'
+        ? "Your account doesn't have access to FR94 Content."
+        : error === 'auth_failed'
+          ? 'Sign-in failed. Please try again.'
+          : null;
 
   async function signInWithGoogle() {
     setLoading(true);
