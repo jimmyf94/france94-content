@@ -1057,7 +1057,15 @@ function resolveVideoAnalysisMode(): 'full' | 'sampled' | 'frames_only' {
   throw new Error(`Invalid VIDEO_ANALYSIS_MODE: ${raw} (expected full, sampled or frames_only)`);
 }
 
-export async function analyzePendingAssets(): Promise<void> {
+export type AnalyzePendingAssetsSummary = {
+  selected: number;
+  processed: number;
+  analyzed: number;
+  failed: number;
+  skipped: number;
+};
+
+export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummary> {
   const batchSize = envInt('CONTENT_ANALYSIS_BATCH_SIZE', 5);
   const maxBytes = maxAnalysisFileBytes();
 
@@ -1082,14 +1090,21 @@ export async function analyzePendingAssets(): Promise<void> {
   if (rows.length === 0) {
     console.log('nothing to process');
     console.log('summary: processed=0 analyzed=0 failed=0 skipped=0');
-    return;
+    return { selected: 0, processed: 0, analyzed: 0, failed: 0, skipped: 0 };
   }
+
+  const queue = [...rows];
+  const analysisConcurrency = Math.min(envInt('CONTENT_ANALYSIS_CONCURRENCY', 3), rows.length);
+  console.log(`[analysis]\tconcurrency=${analysisConcurrency}\tselected=${rows.length}`);
 
   let analyzed = 0;
   let failed = 0;
   let skipped = 0;
 
-  for (const asset of rows) {
+  async function runWorker(): Promise<void> {
+    for (;;) {
+      const asset = queue.shift();
+      if (!asset) return;
     const label = asset.current_filename ?? asset.original_filename;
     console.log(`--- asset ${asset.id} (${label}) ---`);
 
@@ -1350,10 +1365,14 @@ export async function analyzePendingAssets(): Promise<void> {
       );
       failed += 1;
     }
+    }
   }
+
+  await Promise.all(Array.from({ length: analysisConcurrency }, () => runWorker()));
 
   const processed = analyzed + failed;
   console.log(`summary: processed=${processed} analyzed=${analyzed} failed=${failed} skipped=${skipped}`);
+  return { selected: rows.length, processed, analyzed, failed, skipped };
 }
 
 function isExecutedDirectly(): boolean {

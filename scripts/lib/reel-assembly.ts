@@ -163,23 +163,56 @@ export type ScoredReelSeries = {
   score: number;
 };
 
+function hashString(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function seededJitter(input: string, seed: string): number {
+  return hashString(`${seed}:${input}`) / 0xffffffff;
+}
+
+function extractRecentSeriesSlugs(rows: unknown[] | undefined): string[] {
+  if (!rows) return [];
+  const out: string[] = [];
+  for (const row of rows) {
+    if (row == null || typeof row !== 'object') continue;
+    const slug = (row as { selected_series?: unknown }).selected_series;
+    if (typeof slug === 'string' && slug.trim()) out.push(slug.trim());
+  }
+  return out;
+}
+
 /**
- * Deterministic series scoring for reels: weight x matching-clip availability,
- * restricted to series with reels enabled.
+ * Reel series scoring: availability + operator weight, with recent-series penalty
+ * and small seeded jitter so generation rotates instead of locking onto one lane.
  */
 export function scoreSeriesForReels(
   series: SeriesRow[],
   clips: ClipWithAsset[],
+  options: { recentSeriesSlugs?: string[]; seed?: string } = {},
 ): ScoredReelSeries[] {
   const eligible = series.filter(
     (s) => s.status === 'active' && s.weight > 0 && seriesAllowsPostType(s, 'reel'),
   );
+  const recentCounts = new Map<string, number>();
+  for (const slug of options.recentSeriesSlugs ?? []) {
+    recentCounts.set(slug, (recentCounts.get(slug) ?? 0) + 1);
+  }
+  const seed = options.seed ?? new Date().toISOString().slice(0, 10);
   const scored = eligible.map((s) => {
     const matchingClipCount = clips.filter((c) => c.fitting_series_slugs.includes(s.slug)).length;
-    return { series: s, matchingClipCount, score: s.weight * matchingClipCount };
+    const availability = Math.max(1, matchingClipCount);
+    const recentPenalty = 1 + (recentCounts.get(s.slug) ?? 0);
+    const rotation = 0.85 + seededJitter(s.slug, seed) * 0.3;
+    return { series: s, matchingClipCount, score: (s.weight * availability * rotation) / recentPenalty };
   });
 
-  const anyMatches = scored.some((s) => s.score > 0);
+  const anyMatches = scored.some((s) => s.matchingClipCount > 0);
   if (!anyMatches) {
     // No tagged matches: fall back to weight ordering over the whole pool.
     return scored
@@ -190,15 +223,45 @@ export function scoreSeriesForReels(
   return scored.filter((s) => s.score > 0).sort((a, b) => b.score - a.score);
 }
 
-/** Clips matching the series first (newest first), padded with generic reel-friendly clips. */
+/** Clips matching the series first, capped per source asset and rotated across shoots. */
 export function selectClipPoolForSeries(
   clips: ClipWithAsset[],
   seriesSlug: string,
   max = 24,
+  options: { seed?: string; perAssetCap?: number; excludeClipIds?: Iterable<string> } = {},
 ): ClipWithAsset[] {
-  const matching = clips.filter((c) => c.fitting_series_slugs.includes(seriesSlug));
-  const rest = clips.filter((c) => !c.fitting_series_slugs.includes(seriesSlug));
-  return [...matching, ...rest].slice(0, max);
+  const seed = options.seed ?? new Date().toISOString().slice(0, 10);
+  const perAssetCap = options.perAssetCap ?? 3;
+  const excludeClipIds = new Set(options.excludeClipIds ?? []);
+  const usable = clips.filter((c) => !excludeClipIds.has(c.id));
+  const rank = (c: ClipWithAsset): number => {
+    const seriesFit = c.fitting_series_slugs.includes(seriesSlug) ? 2 : 0;
+    const quality = Number(c.asset.quality_score ?? 5) / 10;
+    return seriesFit + quality + seededJitter(c.id, seed);
+  };
+  const byAsset = new Map<string, ClipWithAsset[]>();
+  for (const clip of usable.sort((a, b) => rank(b) - rank(a))) {
+    const key = clip.content_asset_id;
+    const bucket = byAsset.get(key) ?? [];
+    if (bucket.length >= perAssetCap) continue;
+    bucket.push(clip);
+    byAsset.set(key, bucket);
+  }
+
+  const buckets = [...byAsset.values()].sort((a, b) => rank(b[0]!) - rank(a[0]!));
+  const out: ClipWithAsset[] = [];
+  for (let depth = 0; out.length < max; depth++) {
+    let added = false;
+    for (const bucket of buckets) {
+      const clip = bucket[depth];
+      if (!clip) continue;
+      out.push(clip);
+      added = true;
+      if (out.length >= max) break;
+    }
+    if (!added) break;
+  }
+  return out;
 }
 
 function clipForPrompt(c: ClipWithAsset) {
@@ -377,6 +440,8 @@ export async function assembleReelFromClips(params: {
   clipPoolLimit?: number;
   /** When set, assembly only considers these clip ids (reviewer-expanded pool). */
   clipPoolIds?: string[];
+  excludeClipIds?: Iterable<string>;
+  seed?: string;
 }): Promise<AssembleReelResult> {
   const { supabase, ai } = params;
 
@@ -384,7 +449,10 @@ export async function assembleReelFromClips(params: {
     loadActiveSeries(supabase),
     params.clipPoolIds && params.clipPoolIds.length > 0
       ? loadClipsByIds(supabase, params.clipPoolIds)
-      : loadReadyClipsForReels(supabase, { limit: params.clipPoolLimit ?? 200 }),
+      : loadReadyClipsForReels(supabase, {
+          limit: params.clipPoolLimit ?? 200,
+          excludeClipIds: params.excludeClipIds,
+        }),
   ]);
 
   if (allClips.length === 0) {
@@ -396,7 +464,11 @@ export async function assembleReelFromClips(params: {
     };
   }
 
-  const scored = scoreSeriesForReels(allSeries, allClips);
+  const recentSeriesSlugs = extractRecentSeriesSlugs(params.recentCommitted);
+  const scored = scoreSeriesForReels(allSeries, allClips, {
+    recentSeriesSlugs,
+    seed: params.seed,
+  });
   if (scored.length === 0) {
     return { ok: false, skipped: 'no active series with reels enabled' };
   }
@@ -416,7 +488,10 @@ export async function assembleReelFromClips(params: {
   const pool =
     params.clipPoolIds && params.clipPoolIds.length > 0
       ? allClips.filter((c) => c.status === 'ready' && c.asset?.status === 'processed')
-      : selectClipPoolForSeries(allClips, target.slug);
+      : selectClipPoolForSeries(allClips, target.slug, 24, {
+          seed: params.seed,
+          excludeClipIds: params.excludeClipIds,
+        });
   if (pool.length === 0) {
     return {
       ok: false,

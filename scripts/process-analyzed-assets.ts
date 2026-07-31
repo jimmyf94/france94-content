@@ -358,6 +358,15 @@ export async function claimAssetRenaming(supabase: SupabaseClient, assetId: stri
   return (data?.length ?? 0) > 0;
 }
 
+export function isMoveRetryAsset(asset: ProcessableAsset): boolean {
+  return (
+    asset.status === 'error' &&
+    asset.rename_status === 'success' &&
+    asset.move_status === 'failed' &&
+    Boolean(asset.final_filename)
+  );
+}
+
 async function fetchDriveMeta(
   drive: drive_v3.Drive,
   fileId: string,
@@ -508,7 +517,14 @@ async function revertClaimFromRenaming(
   if (error) throw error;
 }
 
-export async function processAnalyzedAssets(): Promise<void> {
+export type ProcessAnalyzedAssetsSummary = {
+  selected: number;
+  processed: number;
+  skipped: number;
+  failed: number;
+};
+
+export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSummary> {
   const batchSize = envInt('CONTENT_RENAME_BATCH_SIZE', 10);
   const inboxFolderId = requireEnv('GOOGLE_DRIVE_FOLDER_ID');
   const processedFolderId = requireEnv('GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID');
@@ -529,7 +545,7 @@ export async function processAnalyzedAssets(): Promise<void> {
 
   if (batch.length === 0) {
     console.log('summary: processed=0 skipped=0 failed=0');
-    return;
+    return { selected: 0, processed: 0, skipped: 0, failed: 0 };
   }
 
   let processed = 0;
@@ -539,11 +555,7 @@ export async function processAnalyzedAssets(): Promise<void> {
   for (const asset of batch) {
     const oldName = asset.current_filename ?? asset.original_filename ?? '(unknown)';
 
-    const isMoveRetry =
-      asset.status === 'error' &&
-      asset.rename_status === 'success' &&
-      asset.move_status === 'failed' &&
-      asset.final_filename;
+    const isMoveRetry = isMoveRetryAsset(asset);
 
     try {
       if (isMoveRetry) {
@@ -617,6 +629,7 @@ export async function processAnalyzedAssets(): Promise<void> {
   }
 
   console.log(`summary: processed=${processed} skipped=${skipped} failed=${failed}`);
+  return { selected: batch.length, processed, skipped, failed };
 }
 
 function isExecutedDirectly(): boolean {

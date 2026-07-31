@@ -63,7 +63,13 @@ async function fetchUnresolved(
   return (data ?? []) as UnresolvedAsset[];
 }
 
-export async function reverseGeocodePendingAssets(): Promise<void> {
+export type ReverseGeocodePendingAssetsSummary = {
+  selected: number;
+  geocoded: number;
+  failed: number;
+};
+
+export async function reverseGeocodePendingAssets(): Promise<ReverseGeocodePendingAssetsSummary> {
   const userAgent = requireEnv('NOMINATIM_USER_AGENT');
   const baseUrl = process.env.NOMINATIM_BASE_URL?.trim() || undefined;
   const acceptLanguage = process.env.NOMINATIM_ACCEPT_LANGUAGE?.trim() || undefined;
@@ -77,7 +83,7 @@ export async function reverseGeocodePendingAssets(): Promise<void> {
 
   if (rows.length === 0) {
     console.log('summary: processed=0 geocoded=0 failed=0');
-    return;
+    return { selected: 0, geocoded: 0, failed: 0 };
   }
 
   let geocoded = 0;
@@ -125,6 +131,7 @@ export async function reverseGeocodePendingAssets(): Promise<void> {
   }
 
   console.log(`summary: processed=${rows.length} geocoded=${geocoded} failed=${failed}`);
+  return { selected: rows.length, geocoded, failed };
 }
 
 function isExecutedDirectly(): boolean {

@@ -184,14 +184,70 @@ const CLIP_WITH_ASSET_COLUMNS = `
   )
 `;
 
+const COMMITTED_CANDIDATE_STATUSES = [
+  'approved',
+  'in_production',
+  'produced',
+  'ready_to_publish',
+  'scheduled',
+  'posted',
+  'published',
+] as const;
+
+function asIsoDaysAgo(days: number): string {
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function asStringArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+}
+
+export async function loadRecentlyUsedClipIds(
+  supabase: SupabaseClient,
+  params: { windowDays?: number; includeNeedsReview?: boolean; limit?: number } = {},
+): Promise<Set<string>> {
+  const windowDays = params.windowDays ?? 21;
+  const limit = params.limit ?? 200;
+  const statuses = params.includeNeedsReview
+    ? [...COMMITTED_CANDIDATE_STATUSES, 'needs_review']
+    : [...COMMITTED_CANDIDATE_STATUSES];
+
+  const { data, error } = await supabase
+    .from('post_candidates')
+    .select('selected_clip_ids, updated_at, created_at')
+    .eq('post_type', 'reel')
+    .in('status', statuses)
+    .gte('updated_at', asIsoDaysAgo(windowDays))
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+
+  if (error) throw new Error(`loadRecentlyUsedClipIds: ${error.message}`);
+
+  const out = new Set<string>();
+  for (const row of data ?? []) {
+    const selected = (row as { selected_clip_ids?: unknown }).selected_clip_ids;
+    for (const id of asStringArray(selected)) out.add(id);
+  }
+  return out;
+}
+
 /**
  * Load ready clips (joined to eligible processed video assets) for reel generation.
  */
 export async function loadReadyClipsForReels(
   supabase: SupabaseClient,
-  params: { limit?: number } = {},
+  params: {
+    limit?: number;
+    cooldownDays?: number;
+    includeNeedsReviewInCooldown?: boolean;
+    excludeClipIds?: Iterable<string>;
+    minFreshClips?: number;
+  } = {},
 ): Promise<ClipWithAsset[]> {
   const limit = params.limit ?? 200;
+  const cooldownDays = params.cooldownDays ?? 21;
+  const excludeClipIds = new Set(params.excludeClipIds ?? []);
   const { data, error } = await supabase
     .from('content_clips')
     .select(CLIP_WITH_ASSET_COLUMNS)
@@ -202,7 +258,22 @@ export async function loadReadyClipsForReels(
     .limit(limit);
 
   if (error) throw new Error(`loadReadyClipsForReels: ${error.message}`);
-  return (data ?? []) as unknown as ClipWithAsset[];
+  const clips = (data ?? []) as unknown as ClipWithAsset[];
+  const recentlyUsed = await loadRecentlyUsedClipIds(supabase, {
+    windowDays: cooldownDays,
+    includeNeedsReview: params.includeNeedsReviewInCooldown ?? true,
+  });
+  for (const id of excludeClipIds) recentlyUsed.add(id);
+
+  const fresh = clips.filter((c) => !recentlyUsed.has(c.id));
+  const minFresh = params.minFreshClips ?? Math.min(limit, 24);
+  if (fresh.length >= minFresh) return fresh;
+
+  const freshIds = new Set(fresh.map((c) => c.id));
+  return [
+    ...fresh,
+    ...clips.filter((c) => !freshIds.has(c.id)),
+  ];
 }
 
 /** Load specific clip rows (with asset join) by id. */

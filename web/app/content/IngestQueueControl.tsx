@@ -132,7 +132,7 @@ export function IngestQueueControl() {
         title={
           runBusy
             ? `Pipeline ${pipelineStatus ?? 'running'}…`
-            : 'Run ingest: Drive → analyze → geocode → process'
+            : 'Run ingest: drain Drive → analyze → geocode → process up to safety limits'
         }
       >
         {dispatching ? 'Dispatching…' : runBusy ? 'Ingest running…' : 'Run ingest'}

@@ -278,7 +278,14 @@ export async function insertAsset(
   if (error) throw error;
 }
 
-export async function ingestDriveFolder(): Promise<void> {
+export type IngestDriveFolderSummary = {
+  scanned: number;
+  inserted: number;
+  skipped: number;
+  errors: number;
+};
+
+export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
   const supabaseUrl = requireEnv('SUPABASE_URL');
   const supabaseKey = requireEnv('SUPABASE_SERVICE_ROLE_KEY');
   const folderId = requireEnv('GOOGLE_DRIVE_FOLDER_ID');
@@ -384,6 +391,7 @@ export async function ingestDriveFolder(): Promise<void> {
   console.log(
     `ingest summary: scanned=${scanned} inserted=${inserted} skipped=${skipped} errors=${errors}`,
   );
+  return { scanned, inserted, skipped, errors };
 }
 
 function isExecutedDirectly(): boolean {

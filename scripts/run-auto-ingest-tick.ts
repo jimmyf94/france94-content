@@ -46,11 +46,25 @@ function isScheduledGithubEvent(): boolean {
 
 type TickSummary = {
   ingested: number;
+  ingest_scanned?: number;
+  ingest_skipped?: number;
+  ingest_errors?: number;
   analyzed: number;
+  analysis_failed?: number;
   processed: number;
+  process_failed?: number;
   geocoded: number;
+  geocode_failed?: number;
   candidates_created: number;
   needs_review_count_after: number;
+  asset_passes?: number;
+  asset_stop_reason?: AssetDrainStopReason;
+  recovered_analyzing?: number;
+  recovered_renaming?: number;
+  remaining_new?: number;
+  remaining_analyzed?: number;
+  remaining_move_retry?: number;
+  remaining_geocode?: number;
   series_slug?: string;
 };
 
@@ -58,6 +72,16 @@ function requireEnv(name: string): string {
   const v = process.env[name];
   if (!v?.trim()) throw new Error(`Missing required environment variable: ${name}`);
   return v.trim();
+}
+
+function envInt(name: string, defaultValue: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return defaultValue;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 1) {
+    throw new Error(`Invalid integer for ${name}: ${raw}`);
+  }
+  return n;
 }
 
 function truncate(msg: string, max = 2000): string {
@@ -148,6 +172,249 @@ async function countGeocodedSince(supabase: SupabaseClient, sinceIso: string): P
   return count ?? 0;
 }
 
+type StaleClaimRecoverySummary = {
+  analyzing: number;
+  renaming: number;
+};
+
+type AssetDrainRemaining = {
+  new: number;
+  analyzed: number;
+  move_retry: number;
+  geocode: number;
+};
+
+export type AssetDrainStopReason = 'drained' | 'max_passes' | 'max_runtime' | 'no_progress';
+
+type AssetDrainSummary = {
+  ingest_scanned: number;
+  ingested: number;
+  ingest_skipped: number;
+  ingest_errors: number;
+  analyzed: number;
+  analysis_failed: number;
+  processed: number;
+  process_failed: number;
+  geocoded: number;
+  geocode_failed: number;
+  passes: number;
+  stop_reason: AssetDrainStopReason;
+  recovered: StaleClaimRecoverySummary;
+  remaining: AssetDrainRemaining;
+};
+
+function totalRemainingAssets(remaining: AssetDrainRemaining): number {
+  return remaining.new + remaining.analyzed + remaining.move_retry + remaining.geocode;
+}
+
+export function resolveAssetDrainStopReason(params: {
+  remaining: AssetDrainRemaining;
+  madeProgress: boolean;
+  passes: number;
+  maxPasses: number;
+  elapsedMs: number;
+  maxRuntimeMs: number;
+}): AssetDrainStopReason | null {
+  if (totalRemainingAssets(params.remaining) === 0) return 'drained';
+  if (params.elapsedMs >= params.maxRuntimeMs) return 'max_runtime';
+  if (params.passes >= params.maxPasses) return 'max_passes';
+  if (!params.madeProgress) return 'no_progress';
+  return null;
+}
+
+async function countNewAssets(supabase: SupabaseClient): Promise<number> {
+  const { count, error } = await supabase
+    .from('content_assets')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'new');
+  if (error) throw new Error(error.message);
+  return count ?? 0;
+}
+
+async function countPendingAnalyzedAssets(supabase: SupabaseClient): Promise<number> {
+  const { count, error } = await supabase
+    .from('content_assets')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'analyzed')
+    .eq('analysis_status', 'complete')
+    .is('final_filename', null)
+    .is('processed_at', null);
+  if (error) throw new Error(error.message);
+  return count ?? 0;
+}
+
+async function countMoveRetryAssets(supabase: SupabaseClient): Promise<number> {
+  const { count, error } = await supabase
+    .from('content_assets')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'error')
+    .eq('rename_status', 'success')
+    .eq('move_status', 'failed')
+    .not('final_filename', 'is', null)
+    .is('processed_at', null);
+  if (error) throw new Error(error.message);
+  return count ?? 0;
+}
+
+async function countPendingGeocodeAssets(supabase: SupabaseClient): Promise<number> {
+  const { count, error } = await supabase
+    .from('content_assets')
+    .select('id', { count: 'exact', head: true })
+    .not('latitude', 'is', null)
+    .not('longitude', 'is', null)
+    .is('geo_resolved_at', null);
+  if (error) throw new Error(error.message);
+  return count ?? 0;
+}
+
+async function countAssetDrainRemaining(supabase: SupabaseClient): Promise<AssetDrainRemaining> {
+  const [newCount, analyzed, moveRetry, geocode] = await Promise.all([
+    countNewAssets(supabase),
+    countPendingAnalyzedAssets(supabase),
+    countMoveRetryAssets(supabase),
+    countPendingGeocodeAssets(supabase),
+  ]);
+  return {
+    new: newCount,
+    analyzed,
+    move_retry: moveRetry,
+    geocode,
+  };
+}
+
+async function recoverStaleAssetClaims(
+  supabase: SupabaseClient,
+): Promise<StaleClaimRecoverySummary> {
+  const staleMinutes = envInt('AUTO_INGEST_STALE_CLAIM_MINUTES', 120);
+  const cutoff = new Date(Date.now() - staleMinutes * 60_000).toISOString();
+  const now = new Date().toISOString();
+
+  const { data: analyzingRows, error: analyzingError } = await supabase
+    .from('content_assets')
+    .update({
+      status: 'new',
+      analysis_status: null,
+      error_message: null,
+      updated_at: now,
+    })
+    .eq('status', 'analyzing')
+    .lt('updated_at', cutoff)
+    .select('id');
+  if (analyzingError) throw new Error(analyzingError.message);
+
+  const { data: renamingRows, error: renamingError } = await supabase
+    .from('content_assets')
+    .update({
+      status: 'analyzed',
+      rename_status: 'failed',
+      move_status: 'failed',
+      error_message: null,
+      updated_at: now,
+    })
+    .eq('status', 'renaming')
+    .eq('analysis_status', 'complete')
+    .is('final_filename', null)
+    .is('processed_at', null)
+    .lt('updated_at', cutoff)
+    .select('id');
+  if (renamingError) throw new Error(renamingError.message);
+
+  return {
+    analyzing: analyzingRows?.length ?? 0,
+    renaming: renamingRows?.length ?? 0,
+  };
+}
+
+async function runAssetDrain(supabase: SupabaseClient): Promise<AssetDrainSummary> {
+  const maxPasses = envInt('AUTO_INGEST_MAX_ASSET_PASSES', 20);
+  const maxRuntimeMs = envInt('AUTO_INGEST_MAX_RUNTIME_MS', 25 * 60 * 1000);
+  const startedMs = Date.now();
+
+  const ingest = await ingestDriveFolder();
+  const recovered = await recoverStaleAssetClaims(supabase);
+  if (recovered.analyzing > 0 || recovered.renaming > 0) {
+    console.log(
+      `[auto-ingest]\trecovered stale claims: analyzing=${recovered.analyzing}\trenaming=${recovered.renaming}`,
+    );
+  }
+
+  let analyzed = 0;
+  let analysisFailed = 0;
+  let processed = 0;
+  let processFailed = 0;
+  let geocoded = 0;
+  let geocodeFailed = 0;
+  let passes = 0;
+  let stopReason: AssetDrainStopReason | null = null;
+  let remaining = await countAssetDrainRemaining(supabase);
+
+  while (!stopReason) {
+    const prePassStop = resolveAssetDrainStopReason({
+      remaining,
+      madeProgress: true,
+      passes,
+      maxPasses,
+      elapsedMs: Date.now() - startedMs,
+      maxRuntimeMs,
+    });
+    if (prePassStop) {
+      stopReason = prePassStop;
+      break;
+    }
+
+    passes += 1;
+    console.log(
+      `[auto-ingest]\tasset pass ${passes}/${maxPasses}\tremaining new=${remaining.new} analyzed=${remaining.analyzed} move_retry=${remaining.move_retry} geocode=${remaining.geocode}`,
+    );
+
+    console.log('[auto-ingest]\tstep: analyze');
+    const analysis = await analyzePendingAssets();
+
+    console.log('[auto-ingest]\tstep: geocode');
+    const geo = await reverseGeocodePendingAssets();
+
+    console.log('[auto-ingest]\tstep: process (rename/move)');
+    const rename = await processAnalyzedAssets();
+
+    analyzed += analysis.analyzed;
+    analysisFailed += analysis.failed;
+    geocoded += geo.geocoded;
+    geocodeFailed += geo.failed;
+    processed += rename.processed;
+    processFailed += rename.failed;
+
+    remaining = await countAssetDrainRemaining(supabase);
+    const madeProgress =
+      analysis.processed > 0 || geo.geocoded > 0 || rename.processed > 0;
+
+    stopReason = resolveAssetDrainStopReason({
+      remaining,
+      madeProgress,
+      passes,
+      maxPasses,
+      elapsedMs: Date.now() - startedMs,
+      maxRuntimeMs,
+    });
+  }
+
+  return {
+    ingest_scanned: ingest.scanned,
+    ingested: ingest.inserted,
+    ingest_skipped: ingest.skipped,
+    ingest_errors: ingest.errors,
+    analyzed,
+    analysis_failed: analysisFailed,
+    processed,
+    process_failed: processFailed,
+    geocoded,
+    geocode_failed: geocodeFailed,
+    passes,
+    stop_reason: stopReason ?? 'max_passes',
+    recovered,
+    remaining,
+  };
+}
+
 async function patchPipeline(
   supabase: SupabaseClient,
   patch: Record<string, unknown>,
@@ -213,25 +480,29 @@ export async function runAutoIngestTick(): Promise<void> {
 
   try {
     if (stage === 'full' || stage === 'assets_only') {
-      console.log('[auto-ingest]\tstep: ingest');
-      await ingestDriveFolder();
-
-      console.log('[auto-ingest]\tstep: analyze');
-      await analyzePendingAssets();
-
-      if (stage === 'assets_only') {
-        console.log('[auto-ingest]\tstep: geocode');
-        await reverseGeocodePendingAssets();
-
-        console.log('[auto-ingest]\tstep: process (rename/move)');
-        await processAnalyzedAssets();
-      } else {
-        console.log('[auto-ingest]\tstep: process (rename/move)');
-        await processAnalyzedAssets();
-
-        console.log('[auto-ingest]\tstep: geocode');
-        await reverseGeocodePendingAssets();
-      }
+      console.log('[auto-ingest]\tstep: drain asset stages');
+      const assetDrain = await runAssetDrain(supabase);
+      summary = {
+        ...summary,
+        ingested: assetDrain.ingested,
+        ingest_scanned: assetDrain.ingest_scanned,
+        ingest_skipped: assetDrain.ingest_skipped,
+        ingest_errors: assetDrain.ingest_errors,
+        analyzed: assetDrain.analyzed,
+        analysis_failed: assetDrain.analysis_failed,
+        processed: assetDrain.processed,
+        process_failed: assetDrain.process_failed,
+        geocoded: assetDrain.geocoded,
+        geocode_failed: assetDrain.geocode_failed,
+        asset_passes: assetDrain.passes,
+        asset_stop_reason: assetDrain.stop_reason,
+        recovered_analyzing: assetDrain.recovered.analyzing,
+        recovered_renaming: assetDrain.recovered.renaming,
+        remaining_new: assetDrain.remaining.new,
+        remaining_analyzed: assetDrain.remaining.analyzed,
+        remaining_move_retry: assetDrain.remaining.move_retry,
+        remaining_geocode: assetDrain.remaining.geocode,
+      };
     } else {
       console.log('[auto-ingest]\tskipping ingest/analyze/process/geocode (candidates_only)');
     }
@@ -244,10 +515,21 @@ export async function runAutoIngestTick(): Promise<void> {
     }
 
     summary = {
-      ingested: await countSince(supabase, 'content_assets', startedAt),
-      analyzed: await countAssetsUpdatedSince(supabase, startedAt, 'analyzed'),
-      processed: await countAssetsUpdatedSince(supabase, startedAt, 'processed'),
-      geocoded: await countGeocodedSince(supabase, startedAt),
+      ...summary,
+      ingested:
+        stage === 'candidates_only' ? await countSince(supabase, 'content_assets', startedAt) : summary.ingested,
+      analyzed:
+        stage === 'candidates_only'
+          ? await countAssetsUpdatedSince(supabase, startedAt, 'analyzed')
+          : summary.analyzed,
+      processed:
+        stage === 'candidates_only'
+          ? await countAssetsUpdatedSince(supabase, startedAt, 'processed')
+          : summary.processed,
+      geocoded:
+        stage === 'candidates_only'
+          ? await countGeocodedSince(supabase, startedAt)
+          : summary.geocoded,
       candidates_created: await countSince(supabase, 'post_candidates', startedAt),
       needs_review_count_after: await needsReviewCount(supabase),
       ...(seriesSlug ? { series_slug: seriesSlug } : {}),

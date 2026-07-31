@@ -56,7 +56,6 @@ import {
   refreshCandidateAssetConflicts,
   updateAssetUsageSummary,
 } from './lib/asset-usage.js';
-import { evaluateCandidateCollision } from './lib/candidate-collision-check.js';
 import { loadRecentLedgerContext, toCommittedPostForPrompt } from './lib/content-ledger.js';
 import { getFirstReviewFolderThumbnailLink } from './lib/review-folder-thumbnail.js';
 import {
@@ -66,17 +65,13 @@ import {
   type SeriesRow,
 } from './lib/content-series.js';
 import { rankAndCapPlannerAssets } from './lib/planner-asset-ranking.js';
-import {
-  planGenerationTargetsWithLLM,
-  selectTopTargets,
-  toFitScoringAsset,
-  type ScoredTarget,
-} from './lib/ai/asset-series-fit.js';
 import { loadReadyClipsForReels } from './lib/content-clips.js';
 import {
   assembleReelFromClips,
   enqueueReelRenderJob,
   insertReelCandidate,
+  scoreSeriesForReels,
+  selectClipPoolForSeries,
 } from './lib/reel-assembly.js';
 import { loadAutoReelRenderEnabled } from './lib/pipeline-settings.js';
 
@@ -201,6 +196,13 @@ function plannerStoryMaxAssets(): number {
   const fromEnv = raw ? Number.parseInt(raw, 10) : NaN;
   const n = Number.isFinite(fromEnv) && fromEnv >= 1 ? fromEnv : 5;
   return Math.min(Math.max(n, 2), 7);
+}
+
+function reelCandidateTarget(): number {
+  const raw = process.env.REEL_CANDIDATE_TARGET?.trim();
+  const fromEnv = raw ? Number.parseInt(raw, 10) : NaN;
+  const fallback = Number.isFinite(fromEnv) && fromEnv >= 1 ? fromEnv : 3;
+  return Math.min(Math.max(fallback, 1), 5);
 }
 
 function utcDateString(d = new Date()): string {
@@ -792,11 +794,10 @@ export async function generatePostCandidatesWithLLM(params: {
   );
   const promptVersion = getFr94PromptVersion();
   const route = await getResolvedModelRoute(params.supabase, 'candidate_generation');
-  const topPairs = params.topPairs ?? plannerTopPairs();
 
   console.log(
     `[planner] model=${route.model} assets=${params.summaries.length} llm_target=${params.dailyTarget} ` +
-      `top_pairs=${topPairs} active_series=${activeSeries.length} stable_chars=${stableSystemInstruction.length} ` +
+      `active_series=${activeSeries.length} stable_chars=${stableSystemInstruction.length} ` +
       `prompt_version=${promptVersion}`,
   );
   if (activeSeries.length > 0) {
@@ -807,211 +808,37 @@ export async function generatePostCandidatesWithLLM(params: {
     console.warn('[planner] no active content_series rows — generation will run without series bias');
   }
 
-  const useTargetMode = activeSeries.length > 0;
-
-  if (!useTargetMode) {
-    console.log('[planner] mode=single (no active series)');
-    const dynamicText = buildPostPlannerDynamicText({
-      summaries: params.summaries as unknown[],
-      dailyTarget: params.dailyTarget,
-      batchDays: params.batchDays,
-      enabledPostTypes: params.enabledPostTypes,
-      avoidRecentRejections: params.avoidRecentRejections,
-      committedRecentPosts: params.committedRecentPosts,
-    });
-    if (dynamicText.length > 40_000) {
-      console.warn(
-        `[planner] large dynamic payload (${dynamicText.length} chars, ${params.summaries.length} assets) — ` +
-          'reduce POST_CANDIDATE_PLANNER_MAX_ASSETS or POST_CANDIDATE_LLM_TARGET if timeouts persist',
-      );
-    }
-    const result = await runSinglePlannerCall({
-      ai,
-      supabase: params.supabase,
-      route,
-      promptVersion,
-      stableSystemInstruction,
-      dynamicText,
-      summaries: params.summaries,
-      enabledPostTypes: params.enabledPostTypes,
-    });
-    return {
-      candidates: result.candidates,
-      llmRaw: { mode: 'single', ...result.llmRaw },
-      model: result.model,
-      rawReturnedCount: result.rawReturnedCount,
-      validationErrors: result.validationErrors,
-      activeSeries,
-    };
-  }
-
-  let selectedTargets: ScoredTarget[] = [];
-  let targetsPlannedCount = 0;
-  const bundleOpts = {
-    carouselMax: plannerCarouselMaxAssets(),
-    storyMax: plannerStoryMaxAssets(),
-  };
-
-  try {
-    const fitAssets = params.summaries.map(toFitScoringAsset);
-    const assetsById = new Map(fitAssets.map((a) => [a.id, a]));
-    const planned = await planGenerationTargetsWithLLM({
-      ai,
-      supabase: params.supabase,
-      promptVersion,
-      assets: fitAssets,
-      series: activeSeries,
-      enabledPostTypes: params.enabledPostTypes,
-    });
-    targetsPlannedCount = planned.length;
-    selectedTargets = selectTopTargets(
-      planned,
-      activeSeries,
-      assetsById,
-      topPairs,
-      bundleOpts,
+  console.log('[planner] mode=single (collapsed strategy)');
+  const dynamicText = buildPostPlannerDynamicText({
+    summaries: params.summaries as unknown[],
+    dailyTarget: params.dailyTarget,
+    batchDays: params.batchDays,
+    enabledPostTypes: params.enabledPostTypes,
+    avoidRecentRejections: params.avoidRecentRejections,
+    committedRecentPosts: params.committedRecentPosts,
+  });
+  if (dynamicText.length > 40_000) {
+    console.warn(
+      `[planner] large dynamic payload (${dynamicText.length} chars, ${params.summaries.length} assets) — ` +
+        'reduce POST_CANDIDATE_PLANNER_MAX_ASSETS or POST_CANDIDATE_LLM_TARGET if timeouts persist',
     );
-    console.log(
-      `[planner] targets: planned=${targetsPlannedCount} selected=${selectedTargets.length} ` +
-        selectedTargets
-          .map(
-            (t) =>
-              `${t.seriesSlug}:${t.postTypeHint}[${t.assetIds.length}](fit=${t.fitScore})`,
-          )
-          .join(', '),
-    );
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    console.warn(`[planner] asset_series_targets failed (${msg}); falling back to single call`);
   }
-
-  if (selectedTargets.length === 0) {
-    console.log('[planner] mode=single (target planning yielded no targets)');
-    const dynamicText = buildPostPlannerDynamicText({
-      summaries: params.summaries as unknown[],
-      dailyTarget: params.dailyTarget,
-      batchDays: params.batchDays,
-      enabledPostTypes: params.enabledPostTypes,
-      avoidRecentRejections: params.avoidRecentRejections,
-      committedRecentPosts: params.committedRecentPosts,
-    });
-    const result = await runSinglePlannerCall({
-      ai,
-      supabase: params.supabase,
-      route,
-      promptVersion,
-      stableSystemInstruction,
-      dynamicText,
-      summaries: params.summaries,
-      enabledPostTypes: params.enabledPostTypes,
-    });
-    return {
-      candidates: result.candidates,
-      llmRaw: { mode: 'single_fallback', targets_planned: targetsPlannedCount, ...result.llmRaw },
-      model: result.model,
-      rawReturnedCount: result.rawReturnedCount,
-      validationErrors: result.validationErrors,
-      activeSeries,
-    };
-  }
-
-  console.log(`[planner] mode=targets (${selectedTargets.length} parallel generation calls)`);
-  const assetById = new Map(params.summaries.map((a) => [a.id, a]));
-
-  const targetResults = await Promise.all(
-    selectedTargets.map(async (target) => {
-      const assets = target.assetIds
-        .map((id) => assetById.get(id))
-        .filter((a): a is AssetSummaryForLLM => a != null);
-      if (assets.length === 0) {
-        return {
-          target,
-          candidates: [] as ValidatedPostCandidateWithRaw[],
-          validationErrors: [`missing assets for target ${target.seriesSlug}`],
-          rawReturnedCount: 0,
-          model: route.model,
-          raw: null as Record<string, unknown> | null,
-        };
-      }
-      try {
-        const result = await runPlannerForTarget({
-          ai,
-          supabase: params.supabase,
-          route,
-          promptVersion,
-          stableSystemInstruction,
-          assets,
-          seriesSlug: target.seriesSlug,
-          postTypeHint: target.postTypeHint,
-          batchDays: params.batchDays,
-          enabledPostTypes: params.enabledPostTypes,
-          avoidRecentRejections: params.avoidRecentRejections,
-          committedRecentPosts: params.committedRecentPosts,
-        });
-        return {
-          target,
-          candidates: result.candidates,
-          validationErrors: result.validationErrors,
-          rawReturnedCount: result.rawReturnedCount,
-          model: result.model,
-          raw: result.candidates[0]?._llmRaw ?? null,
-        };
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.warn(
-          `[planner] target failed series=${target.seriesSlug} type=${target.postTypeHint}: ${msg}`,
-        );
-        return {
-          target,
-          candidates: [] as ValidatedPostCandidateWithRaw[],
-          validationErrors: [
-            `target ${target.seriesSlug}/${target.postTypeHint}: ${msg}`,
-          ],
-          rawReturnedCount: 0,
-          model: route.model,
-          raw: null,
-        };
-      }
-    }),
-  );
-
-  const allCandidates: ValidatedPostCandidateWithRaw[] = [];
-  const allErrors: string[] = [];
-  let rawReturnedCount = 0;
-  const generationRaws: Array<{
-    series_slug: string;
-    post_type_hint: string;
-    asset_ids: string[];
-    raw: Record<string, unknown> | null;
-  }> = [];
-
-  for (const tr of targetResults) {
-    allCandidates.push(...tr.candidates);
-    allErrors.push(...tr.validationErrors);
-    rawReturnedCount += tr.rawReturnedCount;
-    generationRaws.push({
-      series_slug: tr.target.seriesSlug,
-      post_type_hint: tr.target.postTypeHint,
-      asset_ids: tr.target.assetIds,
-      raw: tr.raw,
-    });
-  }
-
-  const modelsUsed = [...new Set(targetResults.map((r) => r.model))];
-  const llmRaw: Record<string, unknown> = {
-    mode: 'targets',
-    targets: selectedTargets,
-    targets_planned: targetsPlannedCount,
-    generation: generationRaws,
-    validation_errors: allErrors.length ? allErrors : undefined,
-  };
-
+  const result = await runSinglePlannerCall({
+    ai,
+    supabase: params.supabase,
+    route,
+    promptVersion,
+    stableSystemInstruction,
+    dynamicText,
+    summaries: params.summaries,
+    enabledPostTypes: params.enabledPostTypes,
+  });
   return {
-    candidates: allCandidates,
-    llmRaw,
-    model: modelsUsed.join(','),
-    rawReturnedCount,
-    validationErrors: allErrors,
+    candidates: result.candidates,
+    llmRaw: { mode: 'single_collapsed', ...result.llmRaw },
+    model: result.model,
+    rawReturnedCount: result.rawReturnedCount,
+    validationErrors: result.validationErrors,
     activeSeries,
   };
 }
@@ -1108,23 +935,77 @@ export async function generatePostCandidates(options?: GeneratePostCandidatesOpt
   if (clipReelActive) {
     const autoReelRenderEnabled = await loadAutoReelRenderEnabled(supabase);
     try {
+      const candidateDate = utcDateString();
       const reelRecent = recentLedger
         .filter((r) => r.post_type === 'reel')
         .map(toCommittedPostForPrompt);
       const ai = createGeminiClient(requireEnv('GEMINI_API_KEY'));
-      const res = await assembleReelFromClips({
-        supabase,
-        ai,
-        recentCommitted: reelRecent,
-        ...(seriesSlug ? { targetSeriesSlug: seriesSlug } : {}),
-      });
+      const targetCount = reelCandidateTarget();
+      const [allSeries, allClips] = await Promise.all([
+        loadActiveSeries(supabase),
+        loadReadyClipsForReels(supabase, { limit: 300 }),
+      ]);
+      const recentSeriesSlugs = reelRecent
+        .map((r) => r.selected_series)
+        .filter((slug): slug is string => typeof slug === 'string' && slug.trim().length > 0);
+      const scoredSeries = seriesSlug
+        ? allSeries
+            .filter((s) => s.slug === seriesSlug)
+            .map((series) => ({ series, matchingClipCount: allClips.length, score: series.weight }))
+        : scoreSeriesForReels(allSeries, allClips, {
+            recentSeriesSlugs,
+            seed: candidateDate,
+          });
+      const reservedClipIds = new Set<string>();
+      const reelRequests: Array<{ targetSeriesSlug: string; clipPoolIds: string[]; seed: string }> = [];
 
-      if (!res.ok) {
-        console.log(`[reel-clips] skipped: ${res.skipped}`);
-      } else {
+      const maxAttempts = Math.max(targetCount, scoredSeries.length) * 2;
+      for (let attempt = 0; scoredSeries.length > 0 && reelRequests.length < targetCount && attempt < maxAttempts; attempt++) {
+        const target = scoredSeries[attempt % scoredSeries.length]!.series;
+        const seed = `${candidateDate}:${target.slug}:${attempt}`;
+        const pool = selectClipPoolForSeries(allClips, target.slug, 24, {
+          seed,
+          excludeClipIds: reservedClipIds,
+        });
+        if (pool.length === 0) continue;
+        for (const clip of pool) reservedClipIds.add(clip.id);
+        reelRequests.push({
+          targetSeriesSlug: target.slug,
+          clipPoolIds: pool.map((clip) => clip.id),
+          seed,
+        });
+      }
+
+      if (reelRequests.length === 0) {
+        reelRequests.push({
+          targetSeriesSlug: seriesSlug ?? scoredSeries[0]?.series.slug ?? '',
+          clipPoolIds: [],
+          seed: `${candidateDate}:fallback`,
+        });
+      }
+
+      const reelResults = await Promise.all(
+        reelRequests.map((request) =>
+          assembleReelFromClips({
+            supabase,
+            ai,
+            recentCommitted: reelRecent,
+            seed: request.seed,
+            ...(request.targetSeriesSlug ? { targetSeriesSlug: request.targetSeriesSlug } : {}),
+            ...(request.clipPoolIds.length > 0 ? { clipPoolIds: request.clipPoolIds } : {}),
+          }),
+        ),
+      );
+
+      for (const res of reelResults) {
+        if (!res.ok) {
+          console.log(`[reel-clips] skipped: ${res.skipped}`);
+          continue;
+        }
+
         const ins = await insertReelCandidate(supabase, {
           reel: res.reel,
-          candidateDate: utcDateString(),
+          candidateDate,
         });
         if (ins.error) {
           console.warn(`[reel-clips] insert failed: ${ins.error}`);
@@ -1157,13 +1038,6 @@ export async function generatePostCandidates(options?: GeneratePostCandidatesOpt
             await refreshCandidateAssetConflicts(supabase, ins.id);
           } catch (e) {
             console.warn(`[reel-clips asset conflicts]\t${ins.id}`, e);
-          }
-
-          try {
-            const collision = await evaluateCandidateCollision(supabase, ins.id, recentLedger);
-            console.log(`[reel-clips collision]\trisk=${collision.risk}`);
-          } catch (e) {
-            console.warn(`[reel-clips collision check]\t${ins.id}`, e);
           }
 
           if (autoReelRenderEnabled) {
@@ -1254,10 +1128,12 @@ export async function generatePostCandidates(options?: GeneratePostCandidatesOpt
   let assetsCopied = 0;
   let skippedDedupe = 0;
   let skippedRejected = 0;
-  let collisionBlocked = 0;
   let insertFailures = 0;
   let driveSetupFailures = 0;
   let copyFailures = 0;
+  const driveSetupTasks: Array<
+    Promise<{ foldersCreated: number; assetsCopied: number; copyFailures: number; driveSetupFailures: number }>
+  > = [];
 
   console.log(
     `LLM candidates: raw=${llmResult.rawReturnedCount}\tvalidated=${llmResult.candidates.length}` +
@@ -1331,53 +1207,60 @@ export async function generatePostCandidates(options?: GeneratePostCandidatesOpt
       console.warn(`[candidate asset conflicts]\t${id}`, e);
     }
 
-    try {
-      const collision = await evaluateCandidateCollision(supabase, id, recentLedger);
-      console.log(`[collision]\t${c.title}\trisk=${collision.risk}`);
-      if (collision.risk === 'blocked') collisionBlocked += 1;
-    } catch (e) {
-      console.warn(`[collision check]\t${id}`, e);
-    }
+    driveSetupTasks.push(
+      (async () => {
+        try {
+          const folder = await createReviewDriveFolder(drive, {
+            parentFolderId: reviewParentId,
+            folderName,
+          });
 
-    try {
-      const folder = await createReviewDriveFolder(drive, {
-        parentFolderId: reviewParentId,
-        folderName,
-      });
-      foldersCreated += 1;
+          const copyRes = await copyAssetsToReviewFolder(drive, {
+            driveFileIds: c.source_drive_file_ids,
+            destFolderId: folder.id,
+          });
+          for (const f of copyRes.failures) {
+            console.warn(`[copy failed]\t${f.drive_file_id}\t${f.message}`);
+          }
 
-      const copyRes = await copyAssetsToReviewFolder(drive, {
-        driveFileIds: c.source_drive_file_ids,
-        destFolderId: folder.id,
-      });
-      assetsCopied += copyRes.copied;
-      copyFailures += copyRes.failures.length;
-      for (const f of copyRes.failures) {
-        console.warn(`[copy failed]\t${f.drive_file_id}\t${f.message}`);
-      }
+          const folderUrl = folder.webViewLink ?? driveFolderUrl(folder.id);
+          let coverThumbnailUrl: string | null = null;
+          try {
+            coverThumbnailUrl = await getFirstReviewFolderThumbnailLink(drive, folder.id, {
+              fallbackDriveFileIds: c.source_drive_file_ids,
+            });
+          } catch (e) {
+            console.warn(`[cover thumbnail]\tpost_candidate=${id}`, e);
+          }
 
-      const folderUrl = folder.webViewLink ?? driveFolderUrl(folder.id);
-      let coverThumbnailUrl: string | null = null;
-      try {
-        coverThumbnailUrl = await getFirstReviewFolderThumbnailLink(drive, folder.id, {
-          fallbackDriveFileIds: c.source_drive_file_ids,
-        });
-      } catch (e) {
-        console.warn(`[cover thumbnail]\tpost_candidate=${id}`, e);
-      }
+          await updatePostCandidateReviewFolder(supabase, {
+            id,
+            review_drive_folder_id: folder.id,
+            review_drive_folder_name: folder.name,
+            review_drive_folder_url: folderUrl,
+            cover_thumbnail_url: coverThumbnailUrl,
+          });
+          return {
+            foldersCreated: 1,
+            assetsCopied: copyRes.copied,
+            copyFailures: copyRes.failures.length,
+            driveSetupFailures: 0,
+          };
+        } catch (e) {
+          const msg = formatGoogleDriveApiError(e);
+          console.warn(`[drive failed]\tpost_candidate=${id}\t(row inserted; no review folder)\t${msg}`);
+          return { foldersCreated: 0, assetsCopied: 0, copyFailures: 0, driveSetupFailures: 1 };
+        }
+      })(),
+    );
+  }
 
-      await updatePostCandidateReviewFolder(supabase, {
-        id,
-        review_drive_folder_id: folder.id,
-        review_drive_folder_name: folder.name,
-        review_drive_folder_url: folderUrl,
-        cover_thumbnail_url: coverThumbnailUrl,
-      });
-    } catch (e) {
-      const msg = formatGoogleDriveApiError(e);
-      console.warn(`[drive failed]\tpost_candidate=${id}\t(row inserted; no review folder)\t${msg}`);
-      driveSetupFailures += 1;
-    }
+  const driveResults = await Promise.all(driveSetupTasks);
+  for (const result of driveResults) {
+    foldersCreated += result.foldersCreated;
+    assetsCopied += result.assetsCopied;
+    copyFailures += result.copyFailures;
+    driveSetupFailures += result.driveSetupFailures;
   }
 
   console.log(
@@ -1391,7 +1274,6 @@ export async function generatePostCandidates(options?: GeneratePostCandidatesOpt
       `assets_copied=${assetsCopied}`,
       `skipped_dedupe=${skippedDedupe}`,
       `skipped_rejected=${skippedRejected}`,
-      `collision_blocked=${collisionBlocked}`,
       `insert_failures=${insertFailures}`,
       `drive_setup_failures=${driveSetupFailures}`,
       `drive_copy_failures=${copyFailures}`,
