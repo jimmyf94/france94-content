@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,26 +6,25 @@ import path from 'node:path';
 import ffmpegPathDefault from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
 
-const FFMPEG_PATH: string | null =
-  (typeof ffmpegPathDefault === 'string' ? ffmpegPathDefault : null) ??
-  process.env.FFMPEG_PATH ??
-  null;
-
-const FFPROBE_PATH: string | null = ffprobeStatic.path ?? process.env.FFPROBE_PATH ?? null;
-
-function requireFfmpeg(): string {
-  if (!FFMPEG_PATH) {
-    throw new Error('ffmpeg binary not found (ffmpeg-static did not provide a path for this platform).');
-  }
-  return FFMPEG_PATH;
+// Some ffprobe-static releases ship Intel-only binaries in the macOS ARM directory.
+function mediaTool(name: 'ffmpeg' | 'ffprobe', bundled: string | null): () => string {
+  let selected: string | undefined;
+  return () => {
+    if (selected) return selected;
+    const envKey = name.toUpperCase() + '_PATH';
+    const override = process.env[envKey]?.trim();
+    for (const bin of override ? [override] : [bundled, name]) {
+      if (bin && spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0) {
+        selected = bin;
+        return bin;
+      }
+    }
+    throw new Error(`Cannot run ${name}. Install it or set ${envKey} to a working binary.`);
+  };
 }
 
-function requireFfprobe(): string {
-  if (!FFPROBE_PATH) {
-    throw new Error('ffprobe binary not found (ffprobe-static did not provide a path for this platform).');
-  }
-  return FFPROBE_PATH;
-}
+const requireFfmpeg = mediaTool('ffmpeg', typeof ffmpegPathDefault === 'string' ? ffmpegPathDefault : null);
+const requireFfprobe = mediaTool('ffprobe', ffprobeStatic.path);
 
 type RunResult = { stdout: string; stderr: string };
 

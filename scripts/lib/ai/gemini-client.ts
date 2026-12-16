@@ -51,7 +51,7 @@ export type {
 } from './resolve-stable-prompt.js';
 
 /** After 2 retries on 503, used when primary is Gemini 3.1 Pro (preview) and still overloaded. */
-export const GEMINI_PRO_HIGH_DEMAND_FALLBACK_MODEL = 'gemini-2.5-pro';
+export const GEMINI_PRO_HIGH_DEMAND_FALLBACK_MODEL = 'gemini-3.8-flash';
 
 /** Initial attempt plus 2 retries on high-demand 503 / transient fetch errors. */
 const HIGH_DEMAND_503_MAX_ATTEMPTS = 3;
@@ -231,6 +231,7 @@ async function modelsGenerateWith503RetriesAndProFallback(
   }
 
   if (
+    !config.cachedContent && // Implicit retry restores the full prompt before switching models.
     isGemini31ProFamilyModel(primaryModel) &&
     lastErr != null &&
     (isGeminiHighDemand503(lastErr) || isGeminiTransientFetchError(lastErr))

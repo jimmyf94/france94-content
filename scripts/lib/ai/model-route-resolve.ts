@@ -29,9 +29,11 @@ export function thinkingLevelToDb(level: ThinkingLevel | null): string | null {
 
 function mergeBaseWithRow(base: ResolvedModelRoute, row: LlmRouteSettingsRow): ResolvedModelRoute {
   const thinkingLevel = thinkingLevelFromDb(row.thinking_level);
+  // Older Studio settings can still point at the retired preview.
+  const storedModel = row.model === 'gemini-3.1-flash-lite-preview' ? base.model : row.model;
   return {
     operation: base.operation,
-    model: base.modelOverriddenFromEnv ? base.model : row.model,
+    model: base.modelOverriddenFromEnv ? base.model : storedModel,
     temperature: row.temperature,
     maxOutputTokens: row.max_output_tokens,
     useCache: row.use_cache,

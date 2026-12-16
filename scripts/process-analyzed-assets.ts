@@ -381,63 +381,41 @@ async function fetchDriveMeta(
   return { name, parents };
 }
 
-function pickRemoveParent(parents: string[], inboxFolderId: string): string | null {
-  if (parents.includes(inboxFolderId)) return inboxFolderId;
-  if (parents.length === 1) return parents[0] ?? null;
-  if (parents.length === 0) return null;
-  return parents[0] ?? null;
-}
-
-async function renameAndMoveDriveFile(
+// A Drive update can succeed just before the DB write fails. Reconcile that
+// case on retry, but never take a file from an unrelated folder.
+export async function moveInboxFile(
   drive: drive_v3.Drive,
   params: {
     driveFileId: string;
     newName: string;
     inboxFolderId: string;
     processedFolderId: string;
+    moveOnly?: boolean;
+    prefix?: string;
   },
-): Promise<void> {
-  const meta = await fetchDriveMeta(drive, params.driveFileId);
-  const removeParent = pickRemoveParent(meta.parents, params.inboxFolderId);
-  if (!removeParent) {
-    throw new Error(`Cannot resolve parent folder for drive file (parents=${meta.parents.join(',')})`);
+): Promise<string> {
+  const { driveFileId, newName, inboxFolderId, processedFolderId, moveOnly, prefix } = params;
+  if (inboxFolderId === processedFolderId) throw new Error('Inbox and processed folders must differ');
+  const { name, parents } = await fetchDriveMeta(drive, driveFileId);
+  if (parents.includes(processedFolderId)) {
+    if (name === newName || (prefix && name.startsWith(prefix + '_') &&
+      /^_\d{3}\.[a-z0-9]+$/i.test(name.slice(prefix.length)))) return name;
+    throw new Error('Unexpected filename in destination. Refusing to overwrite.');
   }
+  if (!parents.includes(inboxFolderId)) throw new Error('File is no longer in the configured inbox');
+  if (moveOnly && name !== newName) throw new Error('Drive name mismatch on move retry');
 
-  await drive.files.update({
-    fileId: params.driveFileId,
+  const { data } = await drive.files.update({
+    fileId: driveFileId,
     supportsAllDrives: true,
-    addParents: params.processedFolderId,
-    removeParents: removeParent,
-    requestBody: { name: params.newName },
+    addParents: processedFolderId,
+    removeParents: inboxFolderId,
+    requestBody: moveOnly ? undefined : { name: newName },
+    fields: 'name,parents',
   });
-}
-
-async function moveDriveFileOnly(
-  drive: drive_v3.Drive,
-  params: {
-    driveFileId: string;
-    expectedName: string;
-    inboxFolderId: string;
-    processedFolderId: string;
-  },
-): Promise<void> {
-  const meta = await fetchDriveMeta(drive, params.driveFileId);
-  if (meta.name !== params.expectedName) {
-    throw new Error(
-      `Drive name mismatch (expected ${params.expectedName}, got ${meta.name}); refusing move-only retry`,
-    );
-  }
-  const removeParent = pickRemoveParent(meta.parents, params.inboxFolderId);
-  if (!removeParent) {
-    throw new Error(`Cannot resolve parent folder for move retry (parents=${meta.parents.join(',')})`);
-  }
-
-  await drive.files.update({
-    fileId: params.driveFileId,
-    supportsAllDrives: true,
-    addParents: params.processedFolderId,
-    removeParents: removeParent,
-  });
+  if (data.name !== newName || !data.parents?.includes(processedFolderId) ||
+      data.parents.includes(inboxFolderId)) throw new Error('Drive did not confirm the requested move');
+  return newName;
 }
 
 async function markProcessed(
@@ -561,9 +539,10 @@ export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSumm
       if (isMoveRetry) {
         const finalName = asset.final_filename as string;
         console.log(`[move-retry]\t${asset.id}\t${oldName}\t→ keep name ${finalName}`);
-        await moveDriveFileOnly(drive, {
+        await moveInboxFile(drive, {
           driveFileId: asset.drive_file_id,
-          expectedName: finalName,
+          newName: finalName,
+          moveOnly: true,
           inboxFolderId,
           processedFolderId,
         });
@@ -590,13 +569,12 @@ export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSumm
       const prefix = buildFilenamePrefix(asset);
       const ext = resolveExtension(asset);
       const parts = buildFilenameBaseParts(asset);
-      const finalName = await ensureUniqueFilename(supabase, drive, processedFolderId, asset, prefix, ext);
+      const proposedName = await ensureUniqueFilename(supabase, drive, processedFolderId, asset, prefix, ext);
 
-      console.log(`[process]\t${asset.id}\t${oldName}\t→ ${finalName}`);
-
-      await renameAndMoveDriveFile(drive, {
+      const finalName = await moveInboxFile(drive, {
         driveFileId: asset.drive_file_id,
-        newName: finalName,
+        newName: proposedName,
+        prefix,
         inboxFolderId,
         processedFolderId,
       });

@@ -33,27 +33,27 @@ export type ResolvedModelRoute = ModelRouteDefaults & {
 
 const DEFAULT_ROUTES: Record<Fr94ModelRouteKey, ModelRouteDefaults> = {
   asset_analysis_image: {
-    model: 'gemini-3.1-flash-lite',
-    temperature: 0.2,
-    maxOutputTokens: 1200,
-    useCache: true,
+    model: 'gemini-3.5-flash-lite',
+    temperature: 1,
+    maxOutputTokens: 4096,
+    useCache: false,
     requireJson: true,
     thinkingLevel: null,
   },
   asset_analysis_video_sampled: {
-    model: 'gemini-3.1-flash-lite',
-    temperature: 0.2,
-    maxOutputTokens: 1500,
-    useCache: true,
+    model: 'gemini-3.5-flash-lite',
+    temperature: 1,
+    maxOutputTokens: 4096,
+    useCache: false,
     requireJson: true,
     thinkingLevel: null,
   },
   asset_analysis_video_full: {
-    model: 'gemini-3.1-pro-preview',
-    temperature: 0.2,
+    model: 'gemini-3.8-flash',
+    temperature: 1,
     // Clip segmentation JSON is large (many clips × rich per-clip metadata).
-    maxOutputTokens: 8192,
-    useCache: true,
+    maxOutputTokens: 32768,
+    useCache: false,
     requireJson: true,
     thinkingLevel: null,
   },
@@ -106,7 +106,7 @@ const DEFAULT_ROUTES: Record<Fr94ModelRouteKey, ModelRouteDefaults> = {
     thinkingLevel: null,
   },
   collision_check: {
-    model: 'gemini-3.1-flash-lite-preview',
+    model: 'gemini-3.1-flash-lite',
     temperature: 0.2,
     maxOutputTokens: 1500,
     useCache: false,
@@ -127,6 +127,11 @@ export type ModelPricingUsdPer1M = {
 };
 
 export const GEMINI_MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingUsdPer1M> = {
+  'gemini-3.8-flash': Date.now() < Date.UTC(2027, 0, 1)
+    ? { input: 0.75, output: 3.75 }
+    : { input: 1.5, output: 7.5 },
+  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
+  'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.1-flash-lite-preview': { input: 0.25, output: 1.5 },
   'gemini-3.1-pro-preview': { input: 2.0, output: 12.0 },
   'gemini-3-flash-preview': { input: 0.5, output: 3.0 },

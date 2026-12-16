@@ -1,6 +1,6 @@
 /**
  * Auto-ingest tick: Drive inbox → analyze → rename → geocode → post candidates.
- * Gated by pipeline_settings.auto_ingest_enabled; auto-pauses at needs_review threshold.
+ * Scheduled asset intake is independent of the post review queue.
  *
  * Usage: npm run auto:ingest-tick
  */
@@ -32,7 +32,9 @@ function resolveAutoIngestStage(): AutoIngestStage {
   const raw = process.env.AUTO_INGEST_STAGE?.trim();
   if (raw === 'candidates_only') return 'candidates_only';
   if (raw === 'assets_only') return 'assets_only';
-  return 'full';
+  if (raw === 'full') return 'full';
+  if (!raw) return 'assets_only';
+  throw new Error('Unknown AUTO_INGEST_STAGE');
 }
 
 function resolvePostCandidateSeriesSlug(): string | null {
@@ -368,7 +370,8 @@ async function runAssetDrain(supabase: SupabaseClient): Promise<AssetDrainSummar
     );
 
     console.log('[auto-ingest]\tstep: analyze');
-    const analysis = await analyzePendingAssets();
+    // Validate the full path with a small first batch before committing more API calls.
+    const analysis = await analyzePendingAssets(passes === 1 ? 2 : undefined);
 
     console.log('[auto-ingest]\tstep: geocode');
     const geo = await reverseGeocodePendingAssets();
@@ -384,8 +387,11 @@ async function runAssetDrain(supabase: SupabaseClient): Promise<AssetDrainSummar
     processFailed += rename.failed;
 
     remaining = await countAssetDrainRemaining(supabase);
-    const madeProgress =
-      analysis.processed > 0 || geo.geocoded > 0 || rename.processed > 0;
+    const madeProgress = analysis.processed > 0 || geo.geocoded > 0 || rename.processed > 0;
+    if ((analysis.failed && !analysis.analyzed) || (rename.failed && !rename.processed)) {
+      stopReason = 'no_progress';
+      break;
+    }
 
     stopReason = resolveAssetDrainStopReason({
       remaining,
@@ -450,9 +456,8 @@ export async function runAutoIngestTick(): Promise<void> {
     return;
   }
 
-  if (needsReview >= settings.auto_pause_threshold && isScheduledGithubEvent()) {
+  if (stage !== 'assets_only' && needsReview >= settings.auto_pause_threshold && isScheduledGithubEvent()) {
     await patchPipeline(supabase, {
-      auto_ingest_enabled: false,
       last_run_status: 'paused_threshold_reached',
       last_run_summary: { needs_review_count: needsReview, threshold: settings.auto_pause_threshold },
     });
@@ -538,9 +543,14 @@ export async function runAutoIngestTick(): Promise<void> {
     const finishedAt = new Date().toISOString();
     const newNeedsReview = summary.needs_review_count_after;
 
-    if (newNeedsReview >= settings.auto_pause_threshold) {
+    if (summary.ingest_errors || summary.analysis_failed || summary.process_failed ||
+        (summary.asset_stop_reason === 'no_progress' && (summary.remaining_new ||
+          summary.remaining_analyzed || summary.remaining_move_retry))) {
+      throw new Error(`Incomplete asset run. Ingest errors: ${summary.ingest_errors}, analysis failures: ${summary.analysis_failed}, move failures: ${summary.process_failed}`);
+    }
+
+    if (stage !== 'assets_only' && newNeedsReview >= settings.auto_pause_threshold) {
       await patchPipeline(supabase, {
-        auto_ingest_enabled: false,
         last_run_finished_at: finishedAt,
         last_run_status: 'paused_threshold_reached',
         last_run_summary: summary,

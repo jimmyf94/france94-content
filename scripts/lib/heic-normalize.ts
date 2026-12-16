@@ -9,38 +9,20 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import { Readable } from 'node:stream';
-
 import type { drive_v3 } from 'googleapis';
+import sharp from 'sharp';
+import path from 'node:path';
+
 import heicConvert from 'heic-convert';
 
-import { DRIVE_FILE_METADATA_FIELDS, fetchDriveFileMedia } from './drive-media-download.js';
-import { formatGoogleDriveApiError } from './google-drive-auth.js';
 import { withTempDir } from './video-preprocess.js';
-
-function fileExtension(filename: string): string | null {
-  const i = filename.lastIndexOf('.');
-  if (i <= 0 || i === filename.length - 1) return null;
-  return filename.slice(i + 1).toLowerCase();
-}
 
 export type HeicOriginalFormat = 'heic' | 'heif';
 
-export type IngestDriveFileResolution = {
-  file: drive_v3.Schema$File;
-  /** Set when the row describes a JPEG converted from HEIC/HEIF */
-  original_format: HeicOriginalFormat | null;
-  /** When non-null, delete this Drive file after a successful DB insert */
-  pendingDeleteDriveFileId: string | null;
-};
-
-function escapeDriveQueryLiteral(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
-function inferHeicFormat(mimeType: string | null | undefined, ext: string | null): HeicOriginalFormat | null {
+export function inferHeicFormat(mimeType: string | null | undefined, ext: string | null): HeicOriginalFormat | null {
   const e = ext?.toLowerCase() ?? '';
   if (e === 'heic') return 'heic';
   if (e === 'heif') return 'heif';
@@ -132,7 +114,7 @@ async function convertViaImageMagick(sourceBuffer: Buffer, inputSuffix: HeicOrig
   throw lastErr ?? new Error('ImageMagick failed');
 }
 
-async function heicBufferToJpeg(sourceBuffer: Buffer, originalFormat: HeicOriginalFormat): Promise<Buffer> {
+export async function heicBufferToJpeg(sourceBuffer: Buffer, originalFormat: HeicOriginalFormat): Promise<Buffer> {
   try {
     const buf = await heicConvert({
       buffer: sourceBuffer,
@@ -169,140 +151,45 @@ async function heicBufferToJpeg(sourceBuffer: Buffer, originalFormat: HeicOrigin
   );
 }
 
-function stemFilename(filename: string): string {
-  const i = filename.lastIndexOf('.');
-  if (i <= 0) return filename || 'image';
-  return filename.slice(0, i) || 'image';
-}
-
-async function driveFileNameExists(
+// Keep the Drive ID, permissions and revision history. The caller has already
+// stored the source metadata and successfully analyzed the converted image.
+export async function saveJpegRevision(
   drive: drive_v3.Drive,
-  params: { parentId: string; name: string },
-): Promise<boolean> {
-  const q =
-    `'${escapeDriveQueryLiteral(params.parentId)}' in parents and trashed = false and name = '${escapeDriveQueryLiteral(params.name)}'`;
-  const res = await drive.files.list({
-    q,
-    fields: 'files(id)',
-    pageSize: 1,
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-  });
-  return (res.data.files?.length ?? 0) > 0;
-}
-
-async function pickUniqueJpegName(
-  drive: drive_v3.Drive,
-  parentId: string,
-  originalName: string,
-): Promise<string> {
-  const stem = stemFilename(originalName);
-  let candidate = `${stem}.jpg`;
-  let n = 2;
-  while (await driveFileNameExists(drive, { parentId, name: candidate })) {
-    candidate = `${stem}_${n}.jpg`;
-    n += 1;
+  fileId: string,
+  inbox: string,
+  source: Buffer,
+  jpeg: Buffer,
+) {
+  const decoded = sharp(jpeg, { failOn: 'warning' });
+  if ((await decoded.metadata()).format !== 'jpeg') throw new Error('Expected JPEG output');
+  await decoded.stats(); // Decode the entire image before changing Drive.
+  const md5 = (data: Buffer) => createHash('md5').update(data).digest('hex');
+  const checksum = md5(jpeg);
+  const fields = 'id,name,mimeType,md5Checksum,parents,trashed,size,modifiedTime';
+  const params = { fileId, supportsAllDrives: true, fields };
+  const { data: current } = await drive.files.get(params);
+  if (!current.parents?.includes(inbox) || current.trashed || current.md5Checksum !== md5(source)) {
+    throw new Error('Source changed since download. Refusing JPEG replacement.');
   }
-  return candidate;
-}
-
-async function safeDeleteDriveFile(drive: drive_v3.Drive, fileId: string, context: string): Promise<void> {
-  try {
-    await drive.files.delete({ fileId, supportsAllDrives: true });
-  } catch (e) {
-    console.warn(`[warn] ${context}: failed to delete Drive file ${fileId}: ${formatGoogleDriveApiError(e)}`);
-  }
-}
-
-/**
- * For HEIC/HEIF: download, convert to JPEG, upload alongside original parent, return new metadata + ids.
- * For other types: return the input file unchanged.
- */
-export async function resolveDriveFileForIngest(
-  drive: drive_v3.Drive,
-  file: drive_v3.Schema$File,
-  inboxFolderId: string,
-  maxBytes: number,
-): Promise<IngestDriveFileResolution> {
-  const id = file.id;
-  if (!id) {
-    throw new Error('Drive file missing id');
-  }
-
-  const name = file.name ?? 'unknown';
-  const ext = fileExtension(name);
-  const originalFormat = inferHeicFormat(file.mimeType ?? null, ext);
-  if (originalFormat == null) {
-    return { file, original_format: null, pendingDeleteDriveFileId: null };
-  }
-
-  const parentId = file.parents?.[0] ?? inboxFolderId;
-
-  console.log(`[heic]\tnormalize\t${name}\t${id}\tformat=${originalFormat}`);
-
-  const sourceBuffer = await fetchDriveFileMedia(drive, id, maxBytes);
-
-  const jpegBuffer = await heicBufferToJpeg(sourceBuffer, originalFormat);
-
-  const outName = await pickUniqueJpegName(drive, parentId, name);
-
-  const created = await drive.files.create({
+  // Recover a successful upload followed by an interrupted registry update.
+  const saved = current.mimeType === 'image/jpeg' ? current : (await drive.files.update({
+    ...params,
     requestBody: {
-      name: outName,
-      parents: [parentId],
+      name: (current.name || 'image').replace(/\.[^.]*$/, '') + '.jpg',
       mimeType: 'image/jpeg',
     },
-    media: {
-      mimeType: 'image/jpeg',
-      body: Readable.from(jpegBuffer),
-    },
-    supportsAllDrives: true,
-    fields: DRIVE_FILE_METADATA_FIELDS,
-  });
-
-  const newId = created.data.id;
-  if (!newId) {
-    throw new Error('Drive files.create returned no id for converted JPEG');
+    media: { mimeType: 'image/jpeg', body: Readable.from([jpeg]) },
+  })).data;
+  if (saved.id !== fileId || saved.mimeType !== 'image/jpeg' || !saved.name ||
+      saved.md5Checksum !== checksum || Number(saved.size) !== jpeg.length) {
+    throw new Error('Drive JPEG verification failed');
   }
-
-  const refreshed = await drive.files.get({
-    fileId: newId,
-    fields: DRIVE_FILE_METADATA_FIELDS,
-    supportsAllDrives: true,
-  });
-
-  const newFile = refreshed.data;
-  if (!newFile.id) {
-    await safeDeleteDriveFile(drive, newId, 'heic normalize missing refreshed id');
-    throw new Error('Drive files.get returned no id after JPEG upload');
-  }
-
   return {
-    file: newFile,
-    original_format: originalFormat,
-    pendingDeleteDriveFileId: id,
+    current_filename: saved.name,
+    file_size: jpeg.length,
+    checksum,
+    mime_type: 'image/jpeg',
+    file_extension: 'jpg',
+    drive_modified_time: saved.modifiedTime,
   };
-}
-
-/** Call after a successful Supabase insert for the derivative row. */
-export async function finalizeHeicIngest(
-  drive: drive_v3.Drive,
-  pendingDeleteDriveFileId: string | null,
-  uploadedJpegId: string,
-): Promise<void> {
-  if (!pendingDeleteDriveFileId) return;
-  try {
-    await drive.files.delete({ fileId: pendingDeleteDriveFileId, supportsAllDrives: true });
-    console.log(`[heic]\tdeleted original\t${pendingDeleteDriveFileId}`);
-  } catch (e) {
-    console.warn(
-      `[warn] heic: could not delete original ${pendingDeleteDriveFileId} (JPEG ${uploadedJpegId} kept): ${formatGoogleDriveApiError(e)}`,
-    );
-  }
-}
-
-/** If DB insert fails after upload, remove the orphan JPEG. */
-export async function rollbackHeicUpload(drive: drive_v3.Drive, uploadedJpegId: string | null): Promise<void> {
-  if (!uploadedJpegId) return;
-  await safeDeleteDriveFile(drive, uploadedJpegId, 'heic rollback orphan JPEG');
 }

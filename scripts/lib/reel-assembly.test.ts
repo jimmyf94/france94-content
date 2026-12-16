@@ -4,6 +4,7 @@ import test from 'node:test';
 import type { ClipWithAsset } from './content-clips.js';
 import type { SeriesRow } from './content-series.js';
 import {
+  REEL_MAX_TOTAL_SEC,
   buildVariantBaseFromCandidate,
   parseReelSpecification,
   pickAlternateSeriesSlug,
@@ -154,7 +155,9 @@ test('validateReelClipSelection trims overage on the last clip', () => {
   );
   assert.ok(!('error' in res));
   if ('error' in res) return;
-  assert.equal(res.totalSec, 18);
+  assert.equal(res.totalSec, REEL_MAX_TOTAL_SEC);
+  assert.equal(res.clips[0].end_sec, 12);
+  assert.equal(res.clips[1].end_sec, REEL_MAX_TOTAL_SEC - 12);
 });
 
 test('validateReelClipSelection rejects unknown clips and too-short selections', () => {

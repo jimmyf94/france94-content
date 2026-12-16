@@ -14,6 +14,7 @@ import {
   fetchDriveFileMedia,
   maxAnalysisFileBytes,
 } from './lib/drive-media-download.js';
+import { heicBufferToJpeg, inferHeicFormat, saveJpegRevision } from './lib/heic-normalize.js';
 import { driveFileViewUrl, getDriveClient } from './ingest-drive-content.js';
 import {
   extractAudio,
@@ -892,6 +893,7 @@ export async function updateAssetAnalysis(
   assetId: string,
   payload: {
     analysis: GeminiAnalysis;
+    jpegRevision?: Awaited<ReturnType<typeof saveJpegRevision>>;
     llm_model: string;
     llm_raw: Record<string, unknown>;
     drive_web_view_link: string;
@@ -934,6 +936,7 @@ export async function updateAssetAnalysis(
   } = payload;
 
   const update: Record<string, unknown> = {
+    ...payload.jpegRevision,
     analyzed_at: now,
     analysis_status: 'complete',
     drive_web_view_link,
@@ -968,16 +971,16 @@ export async function updateAssetAnalysis(
     error_message: null,
   };
 
-  // Only touch geo columns when the analyzer extracted them (videos via ffprobe).
+  // A QuickTime creation date is useful even if the camera did not record GPS.
+  if (payload.capture_time) update.capture_time = payload.capture_time;
+  if (payload.camera_make) update.camera_make = payload.camera_make;
+  if (payload.camera_model) update.camera_model = payload.camera_model;
   // Image rows already had geo populated at ingest from Drive imageMediaMetadata.
   if (geo_source) {
     update.geo_source = geo_source;
     update.latitude = payload.latitude ?? null;
     update.longitude = payload.longitude ?? null;
     update.altitude = payload.altitude ?? null;
-    update.capture_time = payload.capture_time ?? null;
-    update.camera_make = payload.camera_make ?? null;
-    update.camera_model = payload.camera_model ?? null;
   }
 
   if (thumbnail_status != null) {
@@ -1065,8 +1068,17 @@ export type AnalyzePendingAssetsSummary = {
   skipped: number;
 };
 
-export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummary> {
-  const batchSize = envInt('CONTENT_ANALYSIS_BATCH_SIZE', 5);
+// Stop the batch on shared provider failures. Releasing claims lets the next run
+// recover without a database reset or paying to analyze completed files again.
+export function isProviderBlocker(error: unknown): boolean {
+  const err = error as { status?: number; code?: number };
+  const msg = error instanceof Error ? error.message : String(error);
+  return [401, 403, 429, 500, 502, 503, 504].includes(Number(err?.status ?? err?.code)) ||
+    /invalid_grant|API_KEY_INVALID|API key (?:not valid|expired)|RESOURCE_EXHAUSTED|quota exceeded|billing|model[s/]?.*(?:not found|not supported for generateContent)|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg);
+}
+
+export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendingAssetsSummary> {
+  const batchSize = Math.min(limit ?? Infinity, envInt('CONTENT_ANALYSIS_BATCH_SIZE', 5));
   const maxBytes = maxAnalysisFileBytes();
 
   const videoMode = resolveVideoAnalysisMode();
@@ -1101,8 +1113,18 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
   let failed = 0;
   let skipped = 0;
 
+  let blocker: Error | undefined;
+  async function releaseClaim(assetId: string, error: unknown): Promise<void> {
+    blocker ??= error instanceof Error ? error : new Error(String(error));
+    const { error: updateErr } = await supabase.from('content_assets')
+      .update({status: 'new', analysis_status: null, error_message: truncateErrorMessage(blocker.message),
+        updated_at: new Date().toISOString()})
+      .eq('id', assetId).eq('status', 'analyzing');
+    if (updateErr) throw updateErr;
+  }
+
   async function runWorker(): Promise<void> {
-    for (;;) {
+    while (!blocker) {
       const asset = queue.shift();
       if (!asset) return;
     const label = asset.current_filename ?? asset.original_filename;
@@ -1130,13 +1152,14 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
       continue;
     }
 
-    const mimeType = asset.mime_type?.trim() || 'application/octet-stream';
+    let mimeType = asset.mime_type?.trim() || 'application/octet-stream';
 
     let buffer: Buffer;
     try {
       console.log(`[drive]\tdownloading\t${asset.drive_file_id}`);
       buffer = await fetchDriveFileMedia(drive, asset.drive_file_id, maxBytes);
     } catch (e) {
+      if (isProviderBlocker(e)) return releaseClaim(asset.id, e);
       if (e instanceof FileTooLargeError) {
         await markAssetError(supabase, asset.id, e, 'too_large');
       } else {
@@ -1151,6 +1174,13 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
     const category = mediaCategoryFromMime(mimeType);
 
     try {
+      const heic = inferHeicFormat(mimeType, fileExtensionFromAsset(asset));
+      const source = buffer;
+      if (heic) {
+        // If Drive already received the revision on an earlier run, reuse it.
+        if (buffer[0] !== 0xff || buffer[1] !== 0xd8) buffer = await heicBufferToJpeg(buffer, heic);
+        mimeType = 'image/jpeg';
+      }
       let analysis: GeminiAnalysis;
       let rawResponse: Record<string, unknown>;
       let strategy: AnalysisStrategy;
@@ -1185,6 +1215,7 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
               llm: llmCtx,
             });
           } catch (e) {
+            if (isProviderBlocker(e)) throw e;
             const kind =
               e instanceof FullVideoNotEligibleError ? 'ineligible' : 'failed';
             const msg =
@@ -1261,7 +1292,7 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
         const result = await analyzeWithGemini(ai, {
           buffer,
           mimeType,
-          displayName: label,
+          displayName: heic ? label + '.jpg' : label,
           contentAssetId: asset.id,
           llm: llmCtx,
           subOperation:
@@ -1284,22 +1315,7 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
         driveWebViewLink = driveFileViewUrl(asset.drive_file_id);
       }
 
-      const terminalResult = {
-        asset_id: asset.id,
-        drive_file_id: asset.drive_file_id,
-        drive_web_view_link: driveWebViewLink,
-        llm_model: llmModelForDb,
-        analysis_strategy: strategy,
-        duration_seconds: durationSeconds,
-        video_width: videoWidth,
-        video_height: videoHeight,
-        frame_sample_count: frameSampleCount,
-        analysis,
-      };
-      console.log('[llm_result_json]');
-      console.log(JSON.stringify(terminalResult, null, 2));
-
-      const thumbExt = fileExtensionFromAsset(asset);
+      const thumbExt = heic ? 'jpg' : fileExtensionFromAsset(asset);
       const thumbResult = await tryPersistAssetThumbnailFromBuffer(
         supabase,
         asset.id,
@@ -1314,8 +1330,12 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
         console.warn(`[thumb]\tnot stored\t${asset.id}`);
       }
 
+      const jpegRevision = heic
+        ? await saveJpegRevision(drive, asset.drive_file_id, requireEnv('GOOGLE_DRIVE_FOLDER_ID'), source, buffer)
+        : undefined;
       await updateAssetAnalysis(supabase, asset.id, {
         analysis,
+        jpegRevision,
         llm_model: llmModelForDb,
         llm_raw: rawResponse,
         drive_web_view_link: driveWebViewLink,
@@ -1359,6 +1379,7 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
 
       analyzed += 1;
     } catch (e) {
+      if (isProviderBlocker(e)) return releaseClaim(asset.id, e);
       await markAssetError(supabase, asset.id, e, 'failed');
       console.log(
         `[failed]\t${asset.id}\t${truncateErrorMessage(e instanceof Error ? e.message : String(e), 400)}`,
@@ -1370,6 +1391,7 @@ export async function analyzePendingAssets(): Promise<AnalyzePendingAssetsSummar
 
   await Promise.all(Array.from({ length: analysisConcurrency }, () => runWorker()));
 
+  if (blocker) throw blocker;
   const processed = analyzed + failed;
   console.log(`summary: processed=${processed} analyzed=${analyzed} failed=${failed} skipped=${skipped}`);
   return { selected: rows.length, processed, analyzed, failed, skipped };

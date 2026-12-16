@@ -6,11 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { drive_v3 } from 'googleapis';
 
-import {
-  DRIVE_FILE_METADATA_FIELDS,
-  maxAnalysisFileBytes,
-} from './lib/drive-media-download.js';
-import { finalizeHeicIngest, resolveDriveFileForIngest, rollbackHeicUpload } from './lib/heic-normalize.js';
+import { DRIVE_FILE_METADATA_FIELDS } from './lib/drive-media-download.js';
+import { inferHeicFormat } from './lib/heic-normalize.js';
 import { getDriveClient } from './lib/google-drive-auth.js';
 import { inferMediaType } from './lib/media-type.js';
 
@@ -48,7 +45,7 @@ type ContentAssetInsert = {
   camera_make: string | null;
   camera_model: string | null;
   geo_source: string | null;
-  /** Populated when ingesting a JPEG converted from HEIC/HEIF (`heic` / `heif`) */
+  /** The source format is retained when a JPEG revision replaces HEIC/HEIF. */
   original_format: string | null;
 };
 
@@ -210,13 +207,10 @@ function metadataRawFromDriveFile(file: drive_v3.Schema$File): Record<string, un
   return JSON.parse(JSON.stringify(file)) as Record<string, unknown>;
 }
 
-function buildInsertRow(
+export function buildInsertRow(
   file: drive_v3.Schema$File,
   status: AssetStatus,
   errorMessage?: string,
-  original_format: string | null = null,
-  /** HEIC→JPEG: Drive metadata on the new JPEG often omits GPS; copy geo from the listed original */
-  driveFileForImageGeo: drive_v3.Schema$File | null = null,
 ): ContentAssetInsert {
   const name = file.name ?? 'unknown';
   const ext = fileExtension(name);
@@ -225,22 +219,9 @@ function buildInsertRow(
     throw new Error('Drive file missing id');
   }
 
-  let imageGeo: ImageGeo = EMPTY_IMAGE_GEO;
-  if (original_format != null && driveFileForImageGeo != null) {
-    const fromListed = extractImageGeo(driveFileForImageGeo);
-    const fromDerivative = inferMediaType(file.mimeType) === 'image' ? extractImageGeo(file) : EMPTY_IMAGE_GEO;
-    imageGeo = {
-      latitude: fromListed.latitude ?? fromDerivative.latitude,
-      longitude: fromListed.longitude ?? fromDerivative.longitude,
-      altitude: fromListed.altitude ?? fromDerivative.altitude,
-      capture_time: fromListed.capture_time ?? fromDerivative.capture_time,
-      camera_make: fromListed.camera_make ?? fromDerivative.camera_make,
-      camera_model: fromListed.camera_model ?? fromDerivative.camera_model,
-      geo_source: fromListed.geo_source ?? fromDerivative.geo_source,
-    };
-  } else if (inferMediaType(file.mimeType) === 'image') {
-    imageGeo = extractImageGeo(file);
-  }
+  const original_format = inferHeicFormat(file.mimeType, ext);
+  const mimeType = original_format ? `image/${original_format}` : file.mimeType;
+  const imageGeo = inferMediaType(mimeType) === 'image' ? extractImageGeo(file) : EMPTY_IMAGE_GEO;
 
   return {
     drive_file_id: driveFileId,
@@ -248,13 +229,13 @@ function buildInsertRow(
     drive_parent_folder_id: file.parents?.[0] ?? null,
     original_filename: name,
     current_filename: name,
-    mime_type: file.mimeType ?? null,
+    mime_type: mimeType ?? null,
     file_extension: ext,
     file_size: file.size ?? null,
     checksum: file.md5Checksum ?? null,
     drive_created_time: file.createdTime ?? null,
     drive_modified_time: file.modifiedTime ?? null,
-    media_type: inferMediaType(file.mimeType),
+    media_type: inferMediaType(mimeType),
     source: 'google_drive',
     status,
     metadata_raw: metadataRawFromDriveFile(file),
@@ -285,6 +266,26 @@ export type IngestDriveFolderSummary = {
   errors: number;
 };
 
+export function isIngestMedia(file: drive_v3.Schema$File): boolean {
+  return ['image', 'video', 'audio'].includes(inferMediaType(file.mimeType)) ||
+    inferHeicFormat(file.mimeType, fileExtension(file.name ?? '')) != null;
+}
+
+export async function checkDriveFolders(drive: drive_v3.Drive, inbox: string, destination: string) {
+  if (inbox === destination) throw new Error('Inbox and processed folders must be different');
+  await Promise.all([inbox, destination].map(async (fileId) => {
+    const { data } = await drive.files.get({
+      fileId, supportsAllDrives: true,
+      fields: 'mimeType,trashed,capabilities(canListChildren,canAddChildren,canRemoveChildren,canMoveChildrenWithinDrive)',
+    });
+    const caps = data.capabilities;
+    if (data.mimeType !== FOLDER_MIME || data.trashed || !caps?.canListChildren ||
+        (fileId === inbox ? !(caps.canMoveChildrenWithinDrive || caps.canRemoveChildren) : !caps.canAddChildren)) {
+      throw new Error(`Drive ${fileId === inbox ? 'inbox' : 'destination'} is unavailable or lacks move permissions`);
+    }
+  }));
+}
+
 export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
   const supabaseUrl = requireEnv('SUPABASE_URL');
   const supabaseKey = requireEnv('SUPABASE_SERVICE_ROLE_KEY');
@@ -298,6 +299,7 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
   });
 
   const drive = await getDriveClient();
+  await checkDriveFolders(drive, folderId, requireEnv('GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID'));
   const files = await listDriveFiles(drive, folderId);
 
   let scanned = 0;
@@ -305,22 +307,16 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
   let skipped = 0;
   let errors = 0;
 
-  const maxBytes = maxAnalysisFileBytes();
-
   for (const listedFile of files) {
     scanned += 1;
     const label = listedFile.name ?? listedFile.id ?? '(unknown)';
-    let fileForRegistry = listedFile;
-    let heicRollbackJpegId: string | null = null;
+    if (!isIngestMedia(listedFile)) {
+      skipped += 1;
+      continue;
+    }
 
     try {
-      const resolved = await resolveDriveFileForIngest(drive, listedFile, folderId, maxBytes);
-      fileForRegistry = resolved.file;
-      if (resolved.pendingDeleteDriveFileId && fileForRegistry.id) {
-        heicRollbackJpegId = fileForRegistry.id;
-      }
-
-      const id = fileForRegistry.id;
+      const id = listedFile.id;
       if (!id) {
         errors += 1;
         console.log(`[error] ${label}\t(no drive_file_id)\tmissing file id`);
@@ -334,7 +330,7 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
       }
 
       let status: 'new' | 'duplicate' = 'new';
-      const md5 = fileForRegistry.md5Checksum;
+      const md5 = listedFile.md5Checksum;
       if (md5) {
         const dupByChecksum = await checksumExists(supabase, md5);
         if (dupByChecksum) {
@@ -344,47 +340,18 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
         }
       }
 
-      await insertAsset(
-        supabase,
-        buildInsertRow(
-          fileForRegistry,
-          status,
-          undefined,
-          resolved.original_format,
-          resolved.original_format != null ? listedFile : null,
-        ),
-      );
-      heicRollbackJpegId = null;
-
-      await finalizeHeicIngest(drive, resolved.pendingDeleteDriveFileId, id);
+      await insertAsset(supabase, buildInsertRow(listedFile, status));
 
       inserted += 1;
       const rowStatus = status === 'duplicate' ? 'duplicate' : 'new';
-      const outName = fileForRegistry.name ?? id;
+      const outName = listedFile.name ?? id;
       console.log(`[inserted] ${outName}\t${id}\tdb_status=${rowStatus}`);
     } catch (e) {
-      if (heicRollbackJpegId) {
-        await rollbackHeicUpload(drive, heicRollbackJpegId);
-      }
       errors += 1;
       const msg = formatUnknownError(e);
       const idPart = listedFile.id ?? '(no drive_file_id)';
       console.log(`[error] ${label}\t${idPart}\t${truncateErrorMessage(msg, 500)}`);
-
-      if (listedFile.id) {
-        try {
-          await insertAsset(
-            supabase,
-            buildInsertRow(listedFile, 'error', truncateErrorMessage(msg)),
-          );
-          inserted += 1;
-          console.log(`[inserted] ${label}\t${listedFile.id}\tdb_status=error (persisted)`);
-        } catch (inner) {
-          console.error(
-            `error: failed to persist error row for ${label}: ${truncateErrorMessage(formatUnknownError(inner), 500)}`,
-          );
-        }
-      }
+      // Leave transient insert failures unregistered so the next scan can retry.
     }
   }
 

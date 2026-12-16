@@ -24,10 +24,6 @@ export const PIPELINE_POST_TYPES = [
 export type PipelinePostType = (typeof PIPELINE_POST_TYPES)[number];
 
 const INTERVAL_OPTIONS: { label: string; minutes: number }[] = [
-  { label: '5 minutes', minutes: 5 },
-  { label: '10 minutes', minutes: 10 },
-  { label: '15 minutes', minutes: 15 },
-  { label: '30 minutes', minutes: 30 },
   { label: '1 hour', minutes: 60 },
   { label: '2 hours', minutes: 120 },
   { label: '4 hours', minutes: 240 },
@@ -230,11 +226,11 @@ export function PipelineSection({
         <>
           <SettingsCard
             title="Auto-ingest"
-            description="GitHub Actions checks every 5 minutes; the worker only runs when your chosen interval has passed since the last finished run."
+            description="GitHub Actions checks hourly and processes media when the selected interval has passed. Scheduled runs never create or publish posts."
           >
             <FieldRow
               label="Auto-ingest"
-              hint="Drive inbox → analyze → rename → geocode → post suggestions"
+              hint="Drive inbox → analyze → geocode → rename and move"
             >
               <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5">
                 <button
@@ -283,7 +279,7 @@ export function PipelineSection({
 
             <FieldRow
               label="Auto-pause threshold"
-              hint="Pauses auto-ingest when needs_review count reaches this value"
+              hint="Applies to scheduled post suggestions only. Media processing continues."
             >
               <div className="flex items-center gap-2">
                 <input
@@ -334,8 +330,7 @@ export function PipelineSection({
 
             {atThreshold && !data.auto_ingest_enabled && (
               <p className="mt-3 text-xs text-[var(--warn)]">
-                Queue is at or above the pause threshold. Turn auto-ingest back on after you review some
-                candidates.
+                The review queue is full. You can still enable media processing.
               </p>
             )}
           </SettingsCard>
