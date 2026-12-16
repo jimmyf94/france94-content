@@ -106,20 +106,21 @@ export function inferQualityLetter(score: number | string | null | undefined): s
   return 'C';
 }
 
-function isoDateUtc(iso: string | null | undefined): string | null {
-  if (!iso?.trim()) return null;
-  const d = new Date(iso.trim());
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString().slice(0, 10);
-}
-
-export function pickAssetDateUtc(asset: ProcessableAsset): string {
-  return (
-    isoDateUtc(asset.capture_time) ??
-    isoDateUtc(asset.drive_created_time) ??
-    isoDateUtc(asset.imported_at) ??
-    new Date().toISOString().slice(0, 10)
-  );
+export function filenameDate(asset: Pick<ProcessableAsset, 'capture_time' | 'metadata_raw'>): string {
+  const timestamp = Date.parse(asset.capture_time ?? '');
+  if (!Number.isFinite(timestamp)) return 'undated';
+  // Postgres timestamptz keeps the instant, but loses the camera's UTC offset.
+  // Ignore stale tags if a user has since corrected the stored time.
+  const meta = asset.metadata_raw as {
+    quickTimeCreationDate?: unknown;
+    imageMediaMetadata?: { time?: unknown };
+  } | null;
+  for (const raw of [meta?.quickTimeCreationDate, meta?.imageMediaMetadata?.time]) {
+    if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(raw) && Date.parse(raw) === timestamp) {
+      return raw.slice(0, 10);
+    }
+  }
+  return new Date(timestamp).toISOString().slice(0, 10);
 }
 
 function postcodeFromGeoRaw(geoRaw: unknown): string | null {
@@ -199,7 +200,7 @@ export function buildFilenameBaseParts(asset: ProcessableAsset): {
   ext: string;
   postalForDb: string | null;
 } {
-  const dateStr = pickAssetDateUtc(asset);
+  const dateStr = filenameDate(asset);
   const postalToken = resolvePostalCode(asset);
   const postalForDb = postalToken === 'unknown' ? null : postalToken;
   return {

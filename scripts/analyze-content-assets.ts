@@ -157,6 +157,7 @@ type PendingAsset = {
   file_size: number | string | null;
   original_filename: string;
   current_filename: string | null;
+  metadata_raw: Record<string, unknown> | null;
 };
 
 function requireEnv(name: string): string {
@@ -219,7 +220,7 @@ export async function getPendingAssets(
 ): Promise<PendingAsset[]> {
   const { data, error } = await supabase
     .from('content_assets')
-    .select('id, drive_file_id, mime_type, file_size, original_filename, current_filename')
+    .select('id, drive_file_id, mime_type, file_size, original_filename, current_filename, metadata_raw')
     .eq('status', 'new')
     .order('imported_at', { ascending: true })
     .limit(limit);
@@ -567,6 +568,7 @@ export type VideoSampledResult = {
   longitude: number | null;
   altitude: number | null;
   captureTime: string | null;
+  quickTimeCreationDate: string | null;
   cameraMake: string | null;
   cameraModel: string | null;
   llmModel: string;
@@ -715,6 +717,7 @@ export async function analyzeVideoSampled(
       longitude: probe.longitude,
       altitude: probe.altitude,
       captureTime: probe.captureTime,
+      quickTimeCreationDate: probe.quickTimeCreationDate,
       cameraMake: probe.cameraMake,
       cameraModel: probe.cameraModel,
       llmModel: modelUsed,
@@ -742,6 +745,7 @@ export type VideoFullResult = {
   longitude: number | null;
   altitude: number | null;
   captureTime: string | null;
+  quickTimeCreationDate: string | null;
   cameraMake: string | null;
   cameraModel: string | null;
   llmModel: string;
@@ -890,6 +894,7 @@ export async function analyzeVideoFull(
         longitude: probe.longitude,
         altitude: probe.altitude,
         captureTime: probe.captureTime,
+        quickTimeCreationDate: probe.quickTimeCreationDate,
         cameraMake: probe.cameraMake,
         cameraModel: probe.cameraModel,
         llmModel: modelUsed,
@@ -920,6 +925,7 @@ export async function updateAssetAnalysis(
     longitude?: number | null;
     altitude?: number | null;
     capture_time?: string | null;
+    metadata_raw?: Record<string, unknown>;
     camera_make?: string | null;
     camera_model?: string | null;
     geo_source?: string | null;
@@ -985,6 +991,7 @@ export async function updateAssetAnalysis(
 
   // A QuickTime creation date is useful even if the camera did not record GPS.
   if (payload.capture_time) update.capture_time = payload.capture_time;
+  if (payload.metadata_raw) update.metadata_raw = payload.metadata_raw;
   if (payload.camera_make) update.camera_make = payload.camera_make;
   if (payload.camera_model) update.camera_model = payload.camera_model;
   // Image rows already had geo populated at ingest from Drive imageMediaMetadata.
@@ -1206,6 +1213,7 @@ export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendi
       let videoLongitude: number | null = null;
       let videoAltitude: number | null = null;
       let videoCaptureTime: string | null = null;
+      let quickTimeCreationDate: string | null = null;
       let videoCameraMake: string | null = null;
       let videoCameraModel: string | null = null;
       let videoGeoSource: string | null = null;
@@ -1250,6 +1258,7 @@ export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendi
           videoLongitude = fullResult.longitude;
           videoAltitude = fullResult.altitude;
           videoCaptureTime = fullResult.captureTime;
+          quickTimeCreationDate = fullResult.quickTimeCreationDate;
           videoCameraMake = fullResult.cameraMake;
           videoCameraModel = fullResult.cameraModel;
           if (fullResult.latitude != null && fullResult.longitude != null) {
@@ -1289,6 +1298,7 @@ export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendi
           videoLongitude = result.longitude;
           videoAltitude = result.altitude;
           videoCaptureTime = result.captureTime;
+          quickTimeCreationDate = result.quickTimeCreationDate;
           videoCameraMake = result.cameraMake;
           videoCameraModel = result.cameraModel;
           if (result.latitude != null && result.longitude != null) {
@@ -1362,6 +1372,7 @@ export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendi
         longitude: videoLongitude,
         altitude: videoAltitude,
         capture_time: videoCaptureTime,
+        metadata_raw: quickTimeCreationDate ? { ...asset.metadata_raw, quickTimeCreationDate } : undefined,
         camera_make: videoCameraMake,
         camera_model: videoCameraModel,
         geo_source: videoGeoSource,

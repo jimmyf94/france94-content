@@ -51,7 +51,7 @@ function runProcess(bin: string, args: string[]): Promise<RunResult> {
   });
 }
 
-export type ProbeResult = {
+export type ProbeResult = ReturnType<typeof videoDates> & {
   durationSeconds: number | null;
   width: number | null;
   height: number | null;
@@ -59,7 +59,6 @@ export type ProbeResult = {
   latitude: number | null;
   longitude: number | null;
   altitude: number | null;
-  captureTime: string | null;
   cameraMake: string | null;
   cameraModel: string | null;
   raw: Record<string, unknown>;
@@ -150,10 +149,34 @@ function pickStringTag(probeRaw: Record<string, unknown>, ...keys: string[]): st
   return null;
 }
 
-function normalizeIsoDate(s: string | null): string | null {
-  if (!s) return null;
-  const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+// Exports can rewrite the movie header (creation_time) months after recording.
+// Check the camera tag on *all* streams before considering any header timestamp.
+export function videoDates(raw: Record<string, unknown>) {
+  const read = (key: string) => {
+    const format = raw.format as { tags?: Record<string, unknown> } | undefined;
+    const streams = Array.isArray(raw.streams) ? raw.streams : [];
+    for (const section of [format, ...streams]) {
+      const value = lowerKeyMap(section?.tags)[key]?.trim();
+      if (!value) continue;
+      const m = /^(\d{4}-\d{2}-\d{2})[T ]([01]\d|2[0-3]):([0-5]\d):([0-5]\d(?:\.\d+)?)(Z|[+-]\d\d:?\d\d)?$/i.exec(value);
+      if (!m) continue;
+      // Avoid Date.parse rolling an impossible date (e.g. Feb 30) into another day.
+      const day = new Date(m[1] + 'T00:00:00Z');
+      if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(m[1])) continue;
+      const zone = (m[5] || 'Z').replace(/([+-]\d\d)(\d\d)$/, '$1:$2');
+      const iso = `${m[1]}T${m[2]}:${m[3]}:${m[4]}${zone}`;
+      if (Number.isFinite(Date.parse(iso))) return iso;
+    }
+    return null;
+  };
+  const quickTimeCreationDate = read('com.apple.quicktime.creationdate');
+  const header = read('creation_time');
+  const best = quickTimeCreationDate ?? header;
+  return {
+    quickTimeCreationDate,
+    headerTime: header && new Date(header).toISOString(),
+    captureTime: best && new Date(best).toISOString(),
+  };
 }
 
 export async function probeVideo(filePath: string): Promise<ProbeResult> {
@@ -188,7 +211,6 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
   const height = videoStream?.height != null ? Number(videoStream.height) : null;
 
   const geo = parseQuickTimeLocation(parsed);
-  const captureTime = normalizeIsoDate(pickStringTag(parsed, 'creation_time'));
   const cameraMake = pickStringTag(parsed, 'com.apple.quicktime.make', 'make');
   const cameraModel = pickStringTag(parsed, 'com.apple.quicktime.model', 'model');
 
@@ -200,7 +222,7 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
     latitude: geo.latitude,
     longitude: geo.longitude,
     altitude: geo.altitude,
-    captureTime,
+    ...videoDates(parsed),
     cameraMake,
     cameraModel,
     raw: parsed,

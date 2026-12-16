@@ -33,6 +33,7 @@ type AssetRow = {
   file_size: number | string | null;
   original_filename: string;
   current_filename: string | null;
+  metadata_raw: Record<string, unknown> | null;
   status: string;
 };
 
@@ -87,7 +88,7 @@ async function loadTargetAssets(assetIds: string[], limit: number): Promise<Asse
     const { data, error } = await supabase
       .from('content_assets')
       .select(
-        'id, drive_file_id, mime_type, file_size, original_filename, current_filename, status',
+        'id, drive_file_id, mime_type, file_size, original_filename, current_filename, status, metadata_raw',
       )
       .in('id', assetIds)
       .eq('media_type', 'video');
@@ -116,7 +117,7 @@ async function loadTargetAssets(assetIds: string[], limit: number): Promise<Asse
     const { data, error } = await supabase
       .from('content_assets')
       .select(
-        'id, drive_file_id, mime_type, file_size, original_filename, current_filename, status',
+        'id, drive_file_id, mime_type, file_size, original_filename, current_filename, status, metadata_raw',
       )
       .eq('media_type', 'video')
       .in('status', ['processed', 'analyzed', 'ready_for_planning'])
@@ -212,6 +213,9 @@ async function backfillContentClips(): Promise<void> {
         longitude: full.longitude,
         altitude: full.altitude,
         capture_time: full.captureTime,
+        metadata_raw: full.quickTimeCreationDate
+          ? { ...row.metadata_raw, quickTimeCreationDate: full.quickTimeCreationDate }
+          : undefined,
         camera_make: full.cameraMake,
         camera_model: full.cameraModel,
         geo_source: full.latitude != null ? 'ffprobe_quicktime' : null,
