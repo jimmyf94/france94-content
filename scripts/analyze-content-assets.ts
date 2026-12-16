@@ -302,6 +302,18 @@ function extractJsonObject(text: string): string | null {
   return text.slice(start, end + 1);
 }
 
+// The title is display-only. Reuse Gemini's descriptive slug if it omitted
+// the title, while keeping the slug and every classification field validated.
+function withAnalysisTitle(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const row = value as Record<string, unknown>;
+  const title = row.suggested_title;
+  if (title != null && (typeof title !== 'string' || title.trim())) return value;
+  const slug = row.suggested_filename_core;
+  if (typeof slug !== 'string' || !slug) return value;
+  return { ...row, suggested_title: slug[0].toUpperCase() + slug.slice(1).replaceAll('-', ' ') };
+}
+
 /** Parse model output; one repair pass extracts JSON object from surrounding text. */
 export function parseGeminiJson(rawText: string): GeminiAnalysis {
   const trimmed = stripCodeFences(rawText.trim());
@@ -322,7 +334,7 @@ export function parseGeminiJson(rawText: string): GeminiAnalysis {
     }
   }
 
-  const result = geminiAnalysisSchema.safeParse(parsed);
+  const result = geminiAnalysisSchema.safeParse(withAnalysisTitle(parsed));
   if (!result.success) {
     throw new Error(`Invalid analysis schema: ${result.error.message}`);
   }
@@ -349,7 +361,7 @@ export function parseGeminiVideoFullJson(rawText: string): GeminiVideoFullAnalys
     }
   }
 
-  const result = geminiVideoFullSchema.safeParse(parsed);
+  const result = geminiVideoFullSchema.safeParse(withAnalysisTitle(parsed));
   if (!result.success) {
     throw new Error(`Invalid full-video analysis schema: ${result.error.message}`);
   }

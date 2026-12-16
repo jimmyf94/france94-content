@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { drive_v3 } from 'googleapis';
 import { buildInsertRow, checkDriveFolders, isIngestMedia, listDriveFiles } from './ingest-drive-content.js';
-import { isProviderBlocker } from './analyze-content-assets.js';
+import { isProviderBlocker, parseGeminiJson, parseGeminiVideoFullJson } from './analyze-content-assets.js';
 import { moveInboxFile } from './process-analyzed-assets.js';
 import { getModelRoute } from './lib/ai/model-routes.js';
 import { mergeResolvedRouteForPreview } from './lib/ai/model-route-resolve.js';
@@ -112,4 +112,18 @@ test('HEIC replacement verifies readable bytes, keeps ID, and supports interrupt
   assert.equal(revision.checksum, md5(jpeg));
   assert.deepEqual(await saveJpegRevision(drive, file.id, 'in', jpeg, jpeg), revision);
   assert.equal(uploads, 1);
+});
+
+test('missing display titles use the validated slug without weakening required analysis fields', () => {
+  const result = {
+    suggested_filename_core: 'morning-swim', activity: 'swim', content_lane: 'reel',
+    visual_summary: 'Training', semantic_summary: 'Swimming', transcript: '', tags: [],
+    quality_score: 7, human_score: 8, mission_score: 8, sponsor_safety_score: 9,
+    publish_recommendation: 'save_for_later',
+  };
+  assert.equal(parseGeminiJson(JSON.stringify(result)).suggested_title, 'Morning swim');
+  assert.equal(parseGeminiVideoFullJson(JSON.stringify({...result, clips: []})).suggested_title, 'Morning swim');
+  assert.equal(parseGeminiJson(JSON.stringify({...result, suggested_title: 'Pool'})).suggested_title, 'Pool');
+  assert.throws(() => parseGeminiJson(JSON.stringify({...result, activity: 'invalid'})), /Invalid analysis/);
+  assert.throws(() => parseGeminiJson(JSON.stringify({...result, suggested_filename_core: 'invalid slug'})), /Invalid analysis/);
 });
