@@ -43,8 +43,8 @@ function resolvePostCandidateSeriesSlug(): string | null {
   return raw || null;
 }
 
-function isScheduledGithubEvent(): boolean {
-  return process.env.GITHUB_EVENT_NAME?.trim() === 'schedule';
+export function isAutomaticGithubEvent(event = process.env.GITHUB_EVENT_NAME): boolean {
+  return event === 'schedule' || event === 'push';
 }
 
 type TickSummary = {
@@ -116,10 +116,10 @@ async function loadPipeline(supabase: SupabaseClient): Promise<PipelineRow> {
 
 export function shouldSkipIntervalGate(
   settings: PipelineRow,
-  scheduled = isScheduledGithubEvent(),
+  automatic = isAutomaticGithubEvent(),
   trigger = process.env.AUTO_INGEST_TRIGGER,
 ): boolean {
-  if (!scheduled) return false;
+  if (!automatic) return false;
   if (trigger === 'new_media') return false;
   // Continue a capped batch on the next check, even on a long retry interval.
   const reason = settings.last_run_summary?.asset_stop_reason;
@@ -453,7 +453,7 @@ export async function runAutoIngestTick(): Promise<void> {
       (seriesSlug ? `\tseries=${seriesSlug}` : ''),
   );
 
-  if (!settings.auto_ingest_enabled && isScheduledGithubEvent()) {
+  if (!settings.auto_ingest_enabled && isAutomaticGithubEvent()) {
     console.log('[auto-ingest]\tdisabled; exiting');
     return;
   }
@@ -465,7 +465,7 @@ export async function runAutoIngestTick(): Promise<void> {
     return;
   }
 
-  if (stage !== 'assets_only' && needsReview >= settings.auto_pause_threshold && isScheduledGithubEvent()) {
+  if (stage !== 'assets_only' && needsReview >= settings.auto_pause_threshold && isAutomaticGithubEvent()) {
     await patchPipeline(supabase, {
       last_run_status: 'paused_threshold_reached',
       last_run_summary: { needs_review_count: needsReview, threshold: settings.auto_pause_threshold },

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resolveAssetDrainStopReason, shouldSkipIntervalGate } from './run-auto-ingest-tick.js';
+import { isAutomaticGithubEvent, resolveAssetDrainStopReason, shouldSkipIntervalGate } from './run-auto-ingest-tick.js';
 
 const remainingWork = {
   new: 1,
@@ -66,6 +66,20 @@ test('resolveAssetDrainStopReason continues when work remains and progress was m
   );
 });
 
+test('new media bypasses the retry interval on both automatic triggers', () => {
+  const settings = {
+    auto_ingest_enabled: true, auto_pause_threshold: 10, auto_ingest_interval_minutes: 720,
+    last_run_finished_at: new Date().toISOString(), last_run_summary: null,
+  };
+  for (const event of ['push', 'schedule']) {
+    const automatic = isAutomaticGithubEvent(event);
+    assert.equal(automatic, true);
+    assert.equal(shouldSkipIntervalGate(settings, automatic, 'new_media'), false);
+    assert.equal(shouldSkipIntervalGate(settings, automatic, 'retry'), true);
+  }
+  assert.equal(isAutomaticGithubEvent('workflow_dispatch'), false);
+});
+
 test('a capped run can continue on the next tick without waiting a whole interval', () => {
   const settings = {
     auto_ingest_enabled: true, auto_pause_threshold: 10, auto_ingest_interval_minutes: 720,
@@ -73,8 +87,6 @@ test('a capped run can continue on the next tick without waiting a whole interva
   };
   assert.equal(shouldSkipIntervalGate(settings, true), true);
   assert.equal(shouldSkipIntervalGate(settings, false), false);
-  assert.equal(shouldSkipIntervalGate(settings, true, 'new_media'), false);
-  assert.equal(shouldSkipIntervalGate(settings, true, 'retry'), true);
   for (const reason of ['max_runtime', 'max_passes'] as const) {
     assert.equal(shouldSkipIntervalGate({ ...settings, last_run_summary: {asset_stop_reason: reason} }, true), false);
   }
