@@ -69,6 +69,9 @@ function getSupabaseClient(): SupabaseClient {
 export type ProcessableAsset = {
   id: string;
   drive_file_id: string;
+  media_type: string;
+  file_size: string | number | null;
+  duration_seconds: string | number | null;
   drive_parent_folder_id: string | null;
   original_filename: string | null;
   current_filename: string | null;
@@ -95,7 +98,7 @@ export type ProcessableAsset = {
 };
 
 const SELECT_COLUMNS =
-  'id, drive_file_id, drive_parent_folder_id, original_filename, current_filename, file_extension, capture_time, drive_created_time, imported_at, suggested_filename_core, semantic_summary, suggested_title, activity, content_lane, quality_score, geo_locality, geo_admin_region, geo_label, geo_raw, metadata_raw, postal_code, final_filename, rename_status, move_status, status';
+  'id, drive_file_id, media_type, file_size, duration_seconds, drive_parent_folder_id, original_filename, current_filename, file_extension, capture_time, drive_created_time, imported_at, suggested_filename_core, semantic_summary, suggested_title, activity, content_lane, quality_score, geo_locality, geo_admin_region, geo_label, geo_raw, metadata_raw, postal_code, final_filename, rename_status, move_status, status';
 
 export function inferQualityLetter(score: number | string | null | undefined): string {
   if (score == null || score === '') return 'U';
@@ -503,7 +506,7 @@ export type ProcessAnalyzedAssetsSummary = {
   failed: number;
 };
 
-export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSummary> {
+export async function processAnalyzedAssets(onProcessed?: (asset: ProcessableAsset) => void): Promise<ProcessAnalyzedAssetsSummary> {
   const batchSize = envInt('CONTENT_RENAME_BATCH_SIZE', 10);
   const inboxFolderId = requireEnv('GOOGLE_DRIVE_FOLDER_ID');
   const processedFolderId = requireEnv('GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID');
@@ -556,6 +559,7 @@ export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSumm
           driveWebViewLink: link,
         });
         console.log(`[done]\t${asset.id}\tmoved\t${finalName}`);
+        onProcessed?.(asset);
         processed += 1;
         continue;
       }
@@ -589,6 +593,7 @@ export async function processAnalyzedAssets(): Promise<ProcessAnalyzedAssetsSumm
       });
 
       console.log(`[done]\t${asset.id}\trenamed+moved\t${finalName}`);
+      onProcessed?.(asset);
       processed += 1;
     } catch (e) {
       const msg = truncateErrorMessage(formatGoogleDriveApiError(e), 400);

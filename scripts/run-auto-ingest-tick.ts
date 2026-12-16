@@ -14,7 +14,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { analyzePendingAssets } from './analyze-content-assets.js';
 import { generatePostCandidates } from './generate-post-candidates.js';
 import { ingestDriveFolder } from './ingest-drive-content.js';
-import { reportImport } from './notify-ingest.js';
+import { reportImport, type ImportAsset } from './notify-ingest.js';
 import { processAnalyzedAssets } from './process-analyzed-assets.js';
 import { reverseGeocodePendingAssets } from './reverse-geocode-assets.js';
 
@@ -338,12 +338,16 @@ async function recoverStaleAssetClaims(
   };
 }
 
-async function runAssetDrain(supabase: SupabaseClient): Promise<AssetDrainSummary> {
+async function runAssetDrain(supabase: SupabaseClient, assets: Map<string, ImportAsset>): Promise<AssetDrainSummary> {
   const maxPasses = envInt('AUTO_INGEST_MAX_ASSET_PASSES', 20);
   const maxRuntimeMs = envInt('AUTO_INGEST_MAX_RUNTIME_MS', 25 * 60 * 1000);
   const startedMs = Date.now();
 
-  const ingest = await ingestDriveFolder();
+  // Track only this run's successful writes, including moves resumed from earlier runs.
+  // Keep the private Drive IDs and labels out of the pipeline summary and logs.
+  const ingest = await ingestDriveFolder(({ drive_file_id, media_type, file_size, status }) => {
+    assets.set(drive_file_id, { drive_file_id, media_type, file_size, status });
+  });
   const recovered = await recoverStaleAssetClaims(supabase);
   if (recovered.analyzing > 0 || recovered.renaming > 0) {
     console.log(
@@ -388,7 +392,12 @@ async function runAssetDrain(supabase: SupabaseClient): Promise<AssetDrainSummar
     const geo = await reverseGeocodePendingAssets();
 
     console.log('[auto-ingest]\tstep: process (rename/move)');
-    const rename = await processAnalyzedAssets();
+    const rename = await processAnalyzedAssets(asset => {
+      const { drive_file_id, media_type, file_size, duration_seconds, suggested_title,
+        activity, content_lane, quality_score, geo_locality } = asset;
+      assets.set(drive_file_id, { drive_file_id, media_type, file_size, duration_seconds, suggested_title,
+        activity, content_lane, quality_score, geo_locality, status: 'processed' });
+    });
 
     analyzed += analysis.analyzed;
     analysisFailed += analysis.failed;
@@ -443,7 +452,7 @@ async function patchPipeline(
   if (error) throw new Error(error.message);
 }
 
-export async function runAutoIngestTick(): Promise<void> {
+export async function runAutoIngestTick(assets = new Map<string, ImportAsset>()): Promise<void> {
   const supabase = getSupabase();
   const settings = await loadPipeline(supabase);
   const needsReview = await needsReviewCount(supabase);
@@ -497,7 +506,7 @@ export async function runAutoIngestTick(): Promise<void> {
   try {
     if (stage === 'full' || stage === 'assets_only') {
       console.log('[auto-ingest]\tstep: drain asset stages');
-      const assetDrain = await runAssetDrain(supabase);
+      const assetDrain = await runAssetDrain(supabase, assets);
       summary = {
         ...summary,
         ingested: assetDrain.ingested,
@@ -577,7 +586,7 @@ export async function runAutoIngestTick(): Promise<void> {
       });
       console.log('[auto-ingest]\tfinished ok', JSON.stringify(summary));
     }
-    if (stage !== 'candidates_only') await reportImport(summary);
+    if (stage !== 'candidates_only') await reportImport(summary, [...assets.values()]);
   } catch (e) {
     const msg = truncate(e instanceof Error ? e.message : String(e));
     await patchPipeline(supabase, {
@@ -597,8 +606,9 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  runAutoIngestTick().catch(async (err) => {
-    if (process.env.AUTO_INGEST_STAGE?.trim() !== 'candidates_only') await reportImport('failed');
+  const assets = new Map<string, ImportAsset>();
+  runAutoIngestTick(assets).catch(async (err) => {
+    if (process.env.AUTO_INGEST_STAGE?.trim() !== 'candidates_only') await reportImport('failed', [...assets.values()]);
     console.error(err);
     process.exit(1);
   });

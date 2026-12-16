@@ -7,6 +7,9 @@ function makeAsset(overrides: Partial<ProcessableAsset> = {}): ProcessableAsset 
   return {
     id: 'asset-1',
     drive_file_id: 'drive-1',
+    media_type: 'video',
+    file_size: 10000,
+    duration_seconds: 10,
     drive_parent_folder_id: 'inbox',
     original_filename: 'clip.mov',
     current_filename: 'clip.mov',

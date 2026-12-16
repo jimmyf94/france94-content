@@ -285,7 +285,7 @@ export async function checkDriveFolders(drive: drive_v3.Drive, inbox: string, de
   }));
 }
 
-export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
+export async function ingestDriveFolder(onInserted?: (row: ContentAssetInsert) => void): Promise<IngestDriveFolderSummary> {
   const supabaseUrl = requireEnv('SUPABASE_URL');
   const supabaseKey = requireEnv('SUPABASE_SERVICE_ROLE_KEY');
   const folderId = requireEnv('GOOGLE_DRIVE_FOLDER_ID');
@@ -340,8 +340,9 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
         }
       }
 
-      await insertAsset(supabase, buildInsertRow(listedFile, status));
-
+      const row = buildInsertRow(listedFile, status);
+      await insertAsset(supabase, row);
+      onInserted?.(row);
       inserted += 1;
       const rowStatus = status === 'duplicate' ? 'duplicate' : 'new';
       const outName = listedFile.name ?? id;

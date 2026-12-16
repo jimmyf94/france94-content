@@ -124,5 +124,4 @@ jobs:
         env:
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
-          IMPORT_NOTICE: ${{ steps.media.outputs.notice }}
         run: node --experimental-strip-types scripts/notify-ingest.ts "${{ job.status }}"

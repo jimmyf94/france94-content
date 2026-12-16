@@ -65,7 +65,9 @@ Register [France94 Studio in Pushover](https://pushover.net/apps/build). Set `PU
 
 To check delivery, open **Actions → auto-ingest → Run workflow** and enter `notification_test` in the stage field. This only sends a test notification. For a local test with Node 22.18+ run `node --env-file=.env --experimental-strip-types scripts/notify-ingest.ts test` from the repository root.
 
-Each active import reports its result with counts and a link to the GitHub run. Empty checks and candidate-only runs stay silent. Import failures trigger an alert. If Drive checks fail, Studio requests an alert through Actions at most once per hour. If Studio or GitHub dispatch itself is down, check Supabase for the HTTP error. Delivery failures leave the ingestion result unchanged.
+On iPhone, expand the notification and choose **Open in Google Drive** for a single file. Batches link to Processed, or to the inbox when no files moved. Open the message in Pushover for standard HTTPS links on the batch totals and individual titles. The notification lists media types, sizes, new and processed counts, and duplicates. Up to three items show the suggested title, activity, recommended format, duration, AI quality score out of 10 and town when available. These details may appear on the lock screen. Sharing permissions stay unchanged.
+
+The worker only passes a boolean through Actions outputs. A temporary file on the same runner transfers the private message to the Pushover step and is removed when read. Empty checks and candidate-only runs stay silent. Import failures trigger an alert. If Drive checks fail, Studio requests an alert through Actions at most once per hour. If Studio or GitHub dispatch itself is down, check Supabase for the HTTP error. Delivery failures leave the ingestion result unchanged.
 
 ## Access (Google sign-in)
 

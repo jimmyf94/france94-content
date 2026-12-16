@@ -1,0 +1,56 @@
+name: Preview Drive import notification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/preview-drive-notice.yml']
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'jimmyf94/france94-content' && github.actor == 'jimmyf94' && github.event.before == 'e624fe2ff19a98e74c3415f0febf522eed50b901'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare the latest completed batch without touching Drive
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'JS'
+          import { reportImport } from './scripts/notify-ingest.ts';
+          async function get(table, params) {
+            const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+            const url = new URL('/rest/v1/' + table, process.env.SUPABASE_URL);
+            url.search = new URLSearchParams(params);
+            const res = await fetch(url, {headers: {apikey: key, Authorization: 'Bearer ' + key}});
+            if (!res.ok) throw Error('Read failed');
+            return res.json();
+          }
+          const [s] = await get('pipeline_settings', {singleton:'eq.true', last_run_status:'eq.ok',
+            select:'last_run_started_at,last_run_finished_at,last_run_summary'});
+          if (s?.last_run_summary?.processed !== 2 || s.last_run_summary.ingested !== 2) throw Error('Batch changed');
+          const assets = await get('content_assets', {
+            select:'drive_file_id,media_type,file_size,duration_seconds,suggested_title,activity,content_lane,quality_score,geo_locality,status',
+            imported_at:'gte.' + s.last_run_started_at, processed_at:'lte.' + s.last_run_finished_at,
+            status:'eq.processed', media_type:'eq.video', order:'imported_at.asc', limit:'3'});
+          if (assets.length !== 2) throw Error('Batch changed');
+          await reportImport(s.last_run_summary, assets);
+          JS
+      - name: Send the recap to the configured Pushover account
+        env:
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'JS'
+          import { takeRunnerNotice, sendPushover } from './scripts/notify-ingest.ts';
+          const notice = takeRunnerNotice();
+          if (!notice?.driveUrl?.includes('/drive/folders/') || !notice.message.includes('/file/d/')) throw Error('Missing links');
+          const status = await sendPushover({...notice, title: 'France94 · Import recap'});
+          console.log('Pushover delivery:', status);
+          if (status !== 'sent') process.exitCode = 1;
+          JS
