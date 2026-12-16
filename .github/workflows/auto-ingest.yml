@@ -3,6 +3,10 @@ name: auto-ingest
 on:
   schedule:
     - cron: '2-57/5 * * * *'
+  # Validate the probe against Drive when its configuration changes. Never ingest on push.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/auto-ingest.yml', 'scripts/check-drive-inbox.ts']
   workflow_dispatch:
     inputs:
       stage:
@@ -33,7 +37,7 @@ jobs:
           node-version: '22'
       - name: Check Drive inbox
         id: inbox
-        if: github.event_name == 'schedule'
+        if: github.event_name != 'workflow_dispatch'
         timeout-minutes: 2
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -43,9 +47,10 @@ jobs:
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
         run: node --experimental-strip-types scripts/check-drive-inbox.ts
       - run: npm ci
-        if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
+        id: install
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && steps.inbox.outputs.run == 'true')
       - name: Process Drive media
-        if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
+        if: steps.install.outcome == 'success'
         # Public repo. Only expose aggregate counters. Details stay in private Studio.
         shell: bash
         run: |
@@ -74,7 +79,7 @@ jobs:
           POST_CANDIDATE_DAILY_TARGET: '2'
           FR94_PROMPT_VERSION: '2026-05-23-v1'
       - name: Mark auto-ingest failed
-        if: failure() && (github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true')
+        if: failure() && github.event_name != 'push' && (github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true')
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
