@@ -58,6 +58,14 @@ Heavy workers (auto-ingest pipeline, reel render, publishing prep) run **outside
 
 To process media immediately using the root `.env`, run `npm run auto:ingest-tick`. This is a live run that can move and rename files. If Gemini rejects credentials or reaches its quota, the worker leaves the affected items queued. Resolve the provider error, then retry. Public Actions logs only show counts.
 
+## Pushover import notifications
+
+Register [France94 Studio in Pushover](https://pushover.net/apps/build). Set `PUSHOVER_APP_TOKEN` and `PUSHOVER_USER_KEY` in the repository's **Settings → Secrets and variables → Actions**. The root `.env` only configures local runs. Keep these values private.
+
+To check delivery, open **Actions → auto-ingest → Run workflow** and enter `notification_test` in the stage field. This only sends a test notification. For a local test with Node 22.18+ run `node --env-file=.env --experimental-strip-types scripts/notify-ingest.ts test` from the repository root.
+
+Each active import reports its result with counts and a link to the GitHub run. Empty checks and candidate-only runs stay silent. Errors during the check or import trigger a failure notification. Delivery failures leave the ingestion result unchanged.
+
 ## Access (Google sign-in)
 
 Protected routes require a Supabase session from **Google OAuth**:

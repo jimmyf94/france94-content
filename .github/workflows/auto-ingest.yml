@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: 'full | candidates_only | assets_only'
+        description: 'full | candidates_only | assets_only | notification_test'
         required: false
         default: 'assets_only'
       series_slug:
@@ -25,7 +25,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  notification-test:
+    # Allow an explicit deployment test on main without touching the Drive inbox.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.stage == 'notification_test') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[test-pushover]'))
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Send a Pushover test without accessing Drive
+        env:
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+        run: node --experimental-strip-types scripts/notify-ingest.ts test
+
   tick:
+    if: >-
+      inputs.stage != 'notification_test' &&
+      (github.event_name != 'push' || !contains(github.event.head_commit.message, '[test-pushover]'))
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -50,6 +73,7 @@ jobs:
         id: install
         if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
       - name: Process Drive media
+        id: media
         if: steps.install.outcome == 'success'
         # Public repo. Only expose aggregate counters. Details stay in private Studio.
         shell: bash
@@ -112,3 +136,13 @@ jobs:
             --header "Content-Type: application/json" \
             --header "Prefer: return=minimal" \
             --data "$payload"
+      - name: Notify about the Drive import
+        if: >-
+          !cancelled() && inputs.stage != 'candidates_only' &&
+          (failure() || steps.media.outputs.notice != '')
+        continue-on-error: true
+        env:
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+          IMPORT_NOTICE: ${{ steps.media.outputs.notice }}
+        run: node --experimental-strip-types scripts/notify-ingest.ts "${{ job.status }}"

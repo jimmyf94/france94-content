@@ -14,6 +14,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { analyzePendingAssets } from './analyze-content-assets.js';
 import { generatePostCandidates } from './generate-post-candidates.js';
 import { ingestDriveFolder } from './ingest-drive-content.js';
+import { reportImport } from './notify-ingest.js';
 import { processAnalyzedAssets } from './process-analyzed-assets.js';
 import { reverseGeocodePendingAssets } from './reverse-geocode-assets.js';
 
@@ -575,6 +576,7 @@ export async function runAutoIngestTick(): Promise<void> {
       });
       console.log('[auto-ingest]\tfinished ok', JSON.stringify(summary));
     }
+    if (stage !== 'candidates_only') await reportImport(summary);
   } catch (e) {
     const msg = truncate(e instanceof Error ? e.message : String(e));
     await patchPipeline(supabase, {
@@ -594,7 +596,8 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  runAutoIngestTick().catch((err) => {
+  runAutoIngestTick().catch(async (err) => {
+    if (process.env.AUTO_INGEST_STAGE?.trim() !== 'candidates_only') await reportImport('failed');
     console.error(err);
     process.exit(1);
   });
