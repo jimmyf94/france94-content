@@ -4,7 +4,9 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 
 import {
   dispatchPipelineRun,
+  isIngestOverdue,
   isPipelineRunBusy,
+  type PipelineRunStage,
   type PipelineRunPayload,
 } from '@/lib/pipeline-run-client';
 import { readJsonResponse } from '@/lib/read-json-response';
@@ -110,7 +112,7 @@ export function PipelineSection({
 }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [dispatching, setDispatching] = useState<'full' | 'candidates_only' | null>(null);
+  const [dispatching, setDispatching] = useState<PipelineRunStage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<PipelinePayload | null>(null);
   const [thresholdDraft, setThresholdDraft] = useState('5');
@@ -169,7 +171,7 @@ export function PipelineSection({
   );
 
   const dispatchRun = useCallback(
-    async (stage: 'full' | 'candidates_only') => {
+    async (stage: PipelineRunStage) => {
       setDispatching(stage);
       setError(null);
       try {
@@ -180,7 +182,9 @@ export function PipelineSection({
           msg:
             stage === 'full'
               ? 'Full ingest dispatched to GitHub Actions.'
-              : 'Candidate batch dispatched to GitHub Actions.',
+              : stage === 'assets_only'
+                ? 'Drive media processing dispatched to GitHub Actions.'
+                : 'Candidate batch dispatched to GitHub Actions.',
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -206,6 +210,12 @@ export function PipelineSection({
 
   const atThreshold = data != null && data.needs_review_count >= data.auto_pause_threshold;
   const runBusy = isPipelineRunBusy(data?.last_run_status ?? null) || dispatching != null;
+
+  useEffect(() => {
+    if (!isPipelineRunBusy(data?.last_run_status)) return;
+    const id = window.setInterval(() => { void load(); }, 15_000);
+    return () => window.clearInterval(id);
+  }, [data?.last_run_status, load]);
 
   if (loading) {
     return <p className="text-sm text-[var(--muted)]">Loading pipeline settings…</p>;
@@ -328,6 +338,11 @@ export function PipelineSection({
               </span>
             </div>
 
+            {isIngestOverdue(data) && (
+              <p role="status" className="mt-3 text-xs text-[var(--warn)]">
+                The automatic run is overdue. Check that the auto-ingest workflow is enabled in GitHub Actions.
+              </p>
+            )}
             {atThreshold && !data.auto_ingest_enabled && (
               <p className="mt-3 text-xs text-[var(--warn)]">
                 The review queue is full. You can still enable media processing.
@@ -412,14 +427,22 @@ export function PipelineSection({
 
           <SettingsCard
             title="Manual run"
-            description="Trigger GitHub Actions immediately. Use a new candidate batch when the current queue has nothing worth a solo regeneration."
+            description="Process the Drive inbox on its own, or include post suggestions with a full run. Neither option publishes posts."
           >
             <div className="flex flex-wrap gap-3">
               <button
                 type="button"
                 disabled={runBusy}
-                onClick={() => void dispatchRun('full')}
+                onClick={() => void dispatchRun('assets_only')}
                 className="rounded-md border border-[var(--accent)] bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {dispatching === 'assets_only' ? 'Dispatching…' : 'Process Drive inbox'}
+              </button>
+              <button
+                type="button"
+                disabled={runBusy}
+                onClick={() => void dispatchRun('full')}
+                className="rounded-md border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2 text-sm font-medium text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-50"
               >
                 {dispatching === 'full' ? 'Dispatching…' : 'Run full ingest now'}
               </button>

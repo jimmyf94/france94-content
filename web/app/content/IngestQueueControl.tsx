@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   dispatchPipelineRun,
   fetchPipelineStatus,
+  isIngestOverdue,
   isPipelineRunBusy,
 } from '@/lib/pipeline-run-client';
 import { readJsonResponse } from '@/lib/read-json-response';
@@ -48,6 +49,7 @@ export function IngestQueueControl() {
   const [items, setItems] = useState<IngestInboxItem[]>([]);
   const [totalBytes, setTotalBytes] = useState(0);
   const [pipelineStatus, setPipelineStatus] = useState<string | null>(null);
+  const [overdue, setOverdue] = useState(false);
   const [dispatching, setDispatching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -77,8 +79,9 @@ export function IngestQueueControl() {
     try {
       const json = await fetchPipelineStatus();
       setPipelineStatus(json.last_run_status);
+      setOverdue(isIngestOverdue(json));
     } catch {
-      /* ignore */
+      // A transient status failure must not unlock an active job.
     }
   }, []);
 
@@ -104,6 +107,7 @@ export function IngestQueueControl() {
     try {
       const json = await dispatchPipelineRun('assets_only');
       setPipelineStatus(json.last_run_status);
+      setOverdue(isIngestOverdue(json));
       void loadInbox();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -113,10 +117,23 @@ export function IngestQueueControl() {
   }
 
   const waiting = count != null && count > 0;
+  const warning = error ? 'Ingest error'
+    : !waiting || runBusy ? null
+    : pipelineStatus === 'error' ? 'Run failed'
+    : overdue ? 'Overdue' : null;
   const title = count != null ? buildInboxTitle(count, items, totalBytes) : 'Loading ingest folder…';
 
   return (
     <div className="flex shrink-0 items-center gap-1.5" title={error ?? title}>
+      {warning && (
+        <a
+          className="text-xs font-medium text-[var(--bad)] underline"
+          href="/content/review/settings"
+          title={error ?? 'Check the last pipeline run and automatic schedule'}
+        >
+          {warning}
+        </a>
+      )}
       <span
         className={`hidden text-xs tabular-nums sm:inline ${
           waiting ? 'font-medium text-[var(--warn)]' : 'text-[var(--muted)]'

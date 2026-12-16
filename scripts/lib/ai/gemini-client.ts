@@ -288,11 +288,14 @@ export function responseToJson(raw: unknown): Record<string, unknown> {
   };
 }
 
-function usageSnapshot(usage: GenerateContentResponse['usageMetadata']) {
+export function usageSnapshot(usage: GenerateContentResponse['usageMetadata']) {
+  // Standard Gemini pricing includes reasoning in billed output.
+  const generated = usage?.candidatesTokenCount;
+  const thoughts = usage?.thoughtsTokenCount;
   return {
     cachedContentTokenCount: usage?.cachedContentTokenCount ?? null,
     inputTokenCount: usage?.promptTokenCount ?? null,
-    outputTokenCount: usage?.candidatesTokenCount ?? null,
+    outputTokenCount: generated == null && thoughts == null ? null : (generated ?? 0) + (thoughts ?? 0),
     totalTokenCount: usage?.totalTokenCount ?? null,
   };
 }

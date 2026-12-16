@@ -4,7 +4,6 @@ import path from 'node:path';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
-import { heicBufferToJpeg, inferHeicFormat } from './heic-normalize.js';
 import { extractFrames, probeVideo, withTempDir } from './video-preprocess.js';
 
 export const DEFAULT_THUMB_MAX_WIDTH = 512;
@@ -105,8 +104,7 @@ export async function generateAssetThumbnailJpeg(
   const ext = extensionFromMime(params.mimeType, params.fileExtension);
 
   if (category === 'image') {
-    const heic = inferHeicFormat(params.mimeType, ext);
-    return generateImageThumbnailJpeg(heic ? await heicBufferToJpeg(buffer, heic) : buffer, maxWidth);
+    return generateImageThumbnailJpeg(buffer, maxWidth);
   }
   if (category === 'video') {
     return generateVideoThumbnailJpeg(buffer, {

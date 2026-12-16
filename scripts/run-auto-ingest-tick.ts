@@ -1,5 +1,5 @@
 /**
- * Auto-ingest tick: Drive inbox → analyze → rename → geocode → post candidates.
+ * Auto-ingest tick: Drive inbox → analyze → geocode → rename → optional post candidates.
  * Scheduled asset intake is independent of the post review queue.
  *
  * Usage: npm run auto:ingest-tick
@@ -24,6 +24,7 @@ type PipelineRow = {
   auto_pause_threshold: number;
   auto_ingest_interval_minutes: number;
   last_run_finished_at: string | null;
+  last_run_summary: { asset_stop_reason?: AssetDrainStopReason } | null;
 };
 
 type AutoIngestStage = 'full' | 'candidates_only' | 'assets_only';
@@ -99,7 +100,7 @@ function getSupabase(): SupabaseClient {
 async function loadPipeline(supabase: SupabaseClient): Promise<PipelineRow> {
   const { data, error } = await supabase
     .from('pipeline_settings')
-    .select('auto_ingest_enabled,auto_pause_threshold,auto_ingest_interval_minutes,last_run_finished_at')
+    .select('auto_ingest_enabled,auto_pause_threshold,auto_ingest_interval_minutes,last_run_finished_at,last_run_summary')
     .eq('singleton', PIPELINE_SINGLETON)
     .maybeSingle();
   if (error) throw new Error(error.message);
@@ -113,8 +114,11 @@ async function loadPipeline(supabase: SupabaseClient): Promise<PipelineRow> {
   };
 }
 
-function shouldSkipIntervalGate(settings: PipelineRow): boolean {
-  if (!isScheduledGithubEvent()) return false;
+export function shouldSkipIntervalGate(settings: PipelineRow, scheduled = isScheduledGithubEvent()): boolean {
+  if (!scheduled) return false;
+  // Continue a capped batch on the next hourly tick, even on a long interval.
+  const reason = settings.last_run_summary?.asset_stop_reason;
+  if (reason === 'max_runtime' || reason === 'max_passes') return false;
   const finished = settings.last_run_finished_at;
   if (!finished) return false;
   const finishedMs = new Date(finished).getTime();

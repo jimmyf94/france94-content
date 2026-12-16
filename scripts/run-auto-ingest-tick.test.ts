@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resolveAssetDrainStopReason } from './run-auto-ingest-tick.js';
+import { resolveAssetDrainStopReason, shouldSkipIntervalGate } from './run-auto-ingest-tick.js';
 
 const remainingWork = {
   new: 1,
@@ -64,4 +64,17 @@ test('resolveAssetDrainStopReason continues when work remains and progress was m
     }),
     null,
   );
+});
+
+test('a capped run can continue on the next tick without waiting a whole interval', () => {
+  const settings = {
+    auto_ingest_enabled: true, auto_pause_threshold: 10, auto_ingest_interval_minutes: 720,
+    last_run_finished_at: new Date().toISOString(), last_run_summary: null,
+  };
+  assert.equal(shouldSkipIntervalGate(settings, true), true);
+  assert.equal(shouldSkipIntervalGate(settings, false), false);
+  for (const reason of ['max_runtime', 'max_passes'] as const) {
+    assert.equal(shouldSkipIntervalGate({ ...settings, last_run_summary: {asset_stop_reason: reason} }, true), false);
+  }
+  assert.equal(shouldSkipIntervalGate({ ...settings, last_run_summary: {asset_stop_reason: 'drained'} }, true), true);
 });

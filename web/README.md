@@ -48,18 +48,14 @@ Default URL: [http://127.0.0.1:3040/content/review](http://127.0.0.1:3040/conten
 
 Heavy workers (auto-ingest pipeline, reel render, publishing prep) run **outside** Vercel — see auto-ingest below.
 
-## Auto-ingest (Drive → post suggestions)
+## Processing the Drive inbox
 
-1. Drop files in the Drive inbox folder (`GOOGLE_DRIVE_FOLDER_ID`).
-2. In the app: **LLM settings** → **Auto-ingest** → turn **On** and set the pause threshold (default: pause when ≥ 5 candidates are `needs_review`).
-3. GitHub Actions runs `npm run auto:ingest-tick` every 30 minutes (workflow `.github/workflows/auto-ingest.yml`). The tick no-ops when auto-ingest is off or the queue is full.
-4. When paused, review candidates and turn auto-ingest back on from settings.
+1. Set the inbox and destination IDs (`GOOGLE_DRIVE_FOLDER_ID` and `GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID`) in the local environment, GitHub Actions secrets and Vercel. The Drive account needs permission to move files between them.
+2. Place photos and videos directly in the inbox. Studio’s **Run ingest** button starts an immediate media-only run. For recurring runs, enable **Auto-ingest** and select an interval in settings. GitHub checks hourly, so a run may start after the selected interval.
+3. The worker analyzes new files, generates thumbnails and video clips, geocodes coordinates when available, and renames and moves the files. It converts HEIC/HEIF to JPEG as a verified Drive revision on the same ID. Files marked as duplicates remain in the inbox.
+4. Check the last run summary in settings. Media runs are independent of the post review queue. Only a separate explicit request generates post suggestions. Inactive public repositories can have schedules [disabled by GitHub](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/disabling-and-enabling-a-workflow). If overdue, check **Actions → auto-ingest → Enable workflow**.
 
-Local test (uses root `.env`):
-
-```bash
-npm run auto:ingest-tick
-```
+To process media immediately using the root `.env`, run `npm run auto:ingest-tick`. This is a live run that can move and rename files. If Gemini rejects credentials or reaches its quota, the worker leaves the affected items queued. Resolve the provider error, then retry. Public Actions logs only show counts.
 
 ## Access (Google sign-in)
 

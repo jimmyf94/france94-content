@@ -3,9 +3,6 @@ name: auto-ingest
 on:
   schedule:
     - cron: '17 * * * *'
-  # Opt-in deployment check on main. Never run on pull requests or unmarked pushes.
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       stage:
@@ -23,7 +20,6 @@ concurrency:
 
 jobs:
   tick:
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[ingest-assets]')
     permissions:
       contents: read
     runs-on: ubuntu-latest

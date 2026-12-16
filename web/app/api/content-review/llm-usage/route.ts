@@ -92,7 +92,7 @@ export async function GET(req: NextRequest) {
         inputTokens,
         outputTokens,
         callCount: Number(r.call_count) || 0,
-        estimatedCostUsd: estimateLlmCostUsd(model, inputTokens, outputTokens),
+        estimatedCostUsd: estimateLlmCostUsd(model, inputTokens, outputTokens, Date.parse(r.day)),
       };
     });
 
@@ -114,21 +114,16 @@ export async function GET(req: NextRequest) {
       { outputTokens: 0, inputTokens: 0, totalTokens: 0, callCount: 0, failedCount: 0 },
     );
 
-    const tokensByModel = new Map<string, { inputTokens: number; outputTokens: number }>();
-    for (const row of byModelDaily) {
-      const prev = tokensByModel.get(row.model) ?? { inputTokens: 0, outputTokens: 0 };
-      tokensByModel.set(row.model, {
-        inputTokens: prev.inputTokens + row.inputTokens,
-        outputTokens: prev.outputTokens + row.outputTokens,
-      });
-    }
-
+    const pricedModels = new Set<string>();
+    const unpricedModels = new Set<string>();
     let estimatedCostUsd = 0;
-    let unpricedModelCount = 0;
-    for (const [model, tok] of tokensByModel) {
-      const rowCost = estimateLlmCostUsd(model, tok.inputTokens, tok.outputTokens);
-      if (rowCost == null) unpricedModelCount++;
-      else estimatedCostUsd += rowCost;
+    for (const row of byModelDaily) {
+      if (row.estimatedCostUsd == null) {
+        unpricedModels.add(row.model);
+      } else {
+        pricedModels.add(row.model);
+        estimatedCostUsd += row.estimatedCostUsd;
+      }
     }
 
     const estimatedDailyCostUsd =
@@ -150,9 +145,9 @@ export async function GET(req: NextRequest) {
         estimatedTotalUsd: estimatedCostUsd,
         estimatedDailyUsd: estimatedDailyCostUsd,
         estimatedWeeklyUsd: estimatedWeeklyCostUsd,
-        pricedModelCount: tokensByModel.size - unpricedModelCount,
-        unpricedModelCount,
-        note: 'List-price estimates from scripts/lib/ai/model-routes.ts (standard Gemini API tier).',
+        pricedModelCount: pricedModels.size,
+        unpricedModelCount: unpricedModels.size,
+        note: 'Standard Gemini rates including reported thinking tokens. Credits and discounts may change actual charges.',
       },
       runtimeHints: {
         fr94PromptVersion: getFr94PromptVersion(),

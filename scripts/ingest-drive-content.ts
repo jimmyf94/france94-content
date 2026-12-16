@@ -192,6 +192,7 @@ export async function assetExists(
 async function checksumExists(
   supabase: SupabaseClient,
   checksum: string,
+  checkOriginal: boolean,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from('content_assets')
@@ -200,7 +201,17 @@ async function checksumExists(
     .limit(1)
     .maybeSingle();
   if (error) throw error;
-  return data != null;
+  if (data || !checkOriginal) return data != null;
+
+  // A converted JPEG has a different checksum. The intake metadata still has
+  // the source checksum, so uploading the same HEIC twice remains idempotent.
+  const source = await supabase.from('content_assets')
+    .select('id')
+    .eq('metadata_raw->>md5Checksum', checksum)
+    .limit(1)
+    .maybeSingle();
+  if (source.error) throw source.error;
+  return source.data != null;
 }
 
 function metadataRawFromDriveFile(file: drive_v3.Schema$File): Record<string, unknown> {
@@ -332,7 +343,8 @@ export async function ingestDriveFolder(): Promise<IngestDriveFolderSummary> {
       let status: 'new' | 'duplicate' = 'new';
       const md5 = listedFile.md5Checksum;
       if (md5) {
-        const dupByChecksum = await checksumExists(supabase, md5);
+        const heic = inferHeicFormat(listedFile.mimeType, fileExtension(listedFile.name ?? ''));
+        const dupByChecksum = await checksumExists(supabase, md5, heic != null);
         if (dupByChecksum) {
           // Tradeoff: inserting with status `duplicate` keeps every drive_file_id in the registry.
           // Skipping the row would avoid extra rows but hides duplicate uploads from ops visibility.

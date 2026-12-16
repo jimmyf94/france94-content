@@ -19,7 +19,7 @@ const nextConfig: NextConfig = {
       '../prompts/**/*.md',
     ],
   },
-  serverExternalPackages: ['googleapis', 'undici'],
+  serverExternalPackages: ['googleapis', 'undici', 'heic-convert'],
   // Shared `scripts/lib/ai` uses NodeNext-style `.js` import specifiers; map them to `.ts` sources.
   webpack: (config) => {
     config.resolve = config.resolve ?? {};

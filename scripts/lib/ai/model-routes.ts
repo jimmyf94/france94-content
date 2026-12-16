@@ -127,9 +127,7 @@ export type ModelPricingUsdPer1M = {
 };
 
 export const GEMINI_MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingUsdPer1M> = {
-  'gemini-3.8-flash': Date.now() < Date.UTC(2027, 0, 1)
-    ? { input: 0.75, output: 3.75 }
-    : { input: 1.5, output: 7.5 },
+  'gemini-3.8-flash': { input: 1.5, output: 7.5 },
   'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.1-flash-lite-preview': { input: 0.25, output: 1.5 },
@@ -141,9 +139,14 @@ export const GEMINI_MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingUsdPer1
 
 export function resolveModelPricingUsdPer1M(
   model: string | null | undefined,
+  timestamp = Date.now(),
 ): ModelPricingUsdPer1M | null {
   const key = model?.trim() ?? '';
   if (!key) return null;
+  // Use the call date so December estimates do not double on January 1.
+  if (/^gemini-3\.8-flash(?:-\d+)?$/i.test(key) && timestamp < Date.UTC(2027, 0, 1)) {
+    return { input: 0.75, output: 3.75 };
+  }
   const direct = GEMINI_MODEL_PRICING_USD_PER_1M[key];
   if (direct) return direct;
   const lower = key.toLowerCase();
@@ -157,8 +160,9 @@ export function estimateLlmCostUsd(
   model: string | null | undefined,
   inputTokens: number,
   outputTokens: number,
+  timestamp = Date.now(),
 ): number | null {
-  const rates = resolveModelPricingUsdPer1M(model);
+  const rates = resolveModelPricingUsdPer1M(model, timestamp);
   if (!rates) return null;
   const inTok = Math.max(0, inputTokens);
   const outTok = Math.max(0, outputTokens);
