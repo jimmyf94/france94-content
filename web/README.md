@@ -51,10 +51,11 @@ Heavy workers (auto-ingest pipeline, reel render, publishing prep) run **outside
 ## Processing the Drive inbox
 
 1. Set the inbox and destination IDs (`GOOGLE_DRIVE_FOLDER_ID` and `GOOGLE_DRIVE_PROCESSED_RAW_FOLDER_ID`) in the local environment, GitHub Actions secrets and Vercel. The Drive account needs permission to move files between them.
-2. Place photos and videos directly in the inbox. Studio’s **Run ingest** button starts an immediate media-only run. Enable **Auto-ingest** for a GitHub Actions check every five minutes (actual start times can vary). The check uses native Node, lists only inbox metadata, and compares supported file IDs against the registry. One new asset is enough. An empty inbox, unrelated files or known duplicates skip npm installation and analysis.
+   Set `GH_DISPATCH_TOKEN` on Vercel with Actions write access to this repository. Set `GH_REPOSITORY` to `owner/repo` if Vercel Git metadata is unavailable. Deploy the Studio route and workflow before applying `supabase/migrations/20261216141500_drive_inbox_cron.sql` with pg_cron and pg_net enabled. Verify the production URL in the migration first.
+2. Place photos, videos or audio directly in the inbox. Studio’s **Run ingest** button starts an immediate media-only run. With **Auto-ingest** enabled, Supabase Cron calls Studio every five minutes. Each POST uses a one-time ticket valid for 90 seconds. Studio checks Drive metadata and compares supported file IDs against the registry. One new asset starts the GitHub worker. Idle checks use no GitHub runner. A queued dispatch is retried after 15 minutes if no worker starts.
    The **Retry interval** applies to unfinished work when there are no new uploads. Batches that reached their time or pass limit resume on the next check. While idle, the check refreshes pipeline activity at most twice an hour without changing the last processing summary.
 3. The worker analyzes new files, generates thumbnails and video clips, geocodes coordinates when available, and renames and moves the files. It converts HEIC/HEIF to JPEG as a verified Drive revision on the same ID. Files marked as duplicates remain in the inbox.
-4. Check the last run summary in settings. Media runs are independent of the post review queue. Only a separate explicit request generates post suggestions. Inactive public repositories can have schedules [disabled by GitHub](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/disabling-and-enabling-a-workflow). If overdue, check **Actions → auto-ingest → Enable workflow**.
+4. Check the last run summary in settings. Media runs are independent of the post review queue. Only a separate explicit request generates post suggestions. If overdue, inspect `france94-drive-inbox` in Supabase Cron. Join `public.drive_inbox_poll.request_id` to `net._http_response.id` for the latest HTTP result. A successful cron transaction only means the request was queued. Studio returns 200 for idle, 202 for dispatched, 401 for invalid tickets and 502 for check or dispatch errors. Turn off **Auto-ingest** to pause all scheduled requests.
 
 To process media immediately using the root `.env`, run `npm run auto:ingest-tick`. This is a live run that can move and rename files. If Gemini rejects credentials or reaches its quota, the worker leaves the affected items queued. Resolve the provider error, then retry. Public Actions logs only show counts.
 
@@ -64,7 +65,7 @@ Register [France94 Studio in Pushover](https://pushover.net/apps/build). Set `PU
 
 To check delivery, open **Actions → auto-ingest → Run workflow** and enter `notification_test` in the stage field. This only sends a test notification. For a local test with Node 22.18+ run `node --env-file=.env --experimental-strip-types scripts/notify-ingest.ts test` from the repository root.
 
-Each active import reports its result with counts and a link to the GitHub run. Empty checks and candidate-only runs stay silent. Errors during the check or import trigger a failure notification. Delivery failures leave the ingestion result unchanged.
+Each active import reports its result with counts and a link to the GitHub run. Empty checks and candidate-only runs stay silent. Import failures trigger an alert. If Drive checks fail, Studio requests an alert through Actions at most once per hour. If Studio or GitHub dispatch itself is down, check Supabase for the HTTP error. Delivery failures leave the ingestion result unchanged.
 
 ## Access (Google sign-in)
 

@@ -69,7 +69,7 @@ flowchart LR
 Deployment surface:
 
 - **Vercel** hosts only [web/](web) (Root Directory = `web`). Single repo-root `.env` is loaded by `next.config.ts`.
-- **GitHub Actions** runs [.github/workflows/auto-ingest.yml](.github/workflows/auto-ingest.yml) every 30 min → `npm run auto:ingest-tick`. Workers are too heavy for Vercel.
+- **Supabase Cron** calls Studio every five minutes to check Drive metadata. Studio dispatches [.github/workflows/auto-ingest.yml](.github/workflows/auto-ingest.yml) for media processing when needed.
 - **Supabase** = Postgres + Storage (`PUBLIC_MEDIA_BUCKET_NAME`) + Auth (Google OAuth).
 
 ---
@@ -335,7 +335,7 @@ These have the highest blast radius — central state machines, credential bound
 | [web/app/content/review/settings/page.tsx](web/app/content/review/settings/page.tsx) | Single client component for pipeline + LLM + prompts + charts. |
 | [web/next.config.ts](web/next.config.ts) | `outputFileTracingIncludes` for prompts + webpack `extensionAlias` for `@fr94/*` — silently affects what ships to Vercel. |
 | [web/tsconfig.json](web/tsconfig.json) | `@fr94/*` path aliases — web depends on `scripts/lib` through these. |
-| [.github/workflows/auto-ingest.yml](.github/workflows/auto-ingest.yml) | Wakes the whole pipeline every 30 min. Don't touch the secrets list casually. |
+| [.github/workflows/auto-ingest.yml](.github/workflows/auto-ingest.yml) | Runs on demand for imports, candidate generation or Pushover alerts. |
 | Repo root `.env` | Single source of truth for all secrets (Drive refresh token, Gemini key, IG token, Supabase service role). |
 
 ---

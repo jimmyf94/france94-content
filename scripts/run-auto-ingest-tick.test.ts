@@ -66,7 +66,7 @@ test('resolveAssetDrainStopReason continues when work remains and progress was m
   );
 });
 
-test('new media bypasses the retry interval on both automatic triggers', () => {
+test('new media bypasses the retry interval on automatic triggers', () => {
   const settings = {
     auto_ingest_enabled: true, auto_pause_threshold: 10, auto_ingest_interval_minutes: 720,
     last_run_finished_at: new Date().toISOString(), last_run_summary: null,
@@ -77,7 +77,10 @@ test('new media bypasses the retry interval on both automatic triggers', () => {
     assert.equal(shouldSkipIntervalGate(settings, automatic, 'new_media'), false);
     assert.equal(shouldSkipIntervalGate(settings, automatic, 'retry'), true);
   }
-  assert.equal(isAutomaticGithubEvent('workflow_dispatch'), false);
+  for (const trigger of ['new_media', 'resume', 'retry']) {
+    assert.equal(isAutomaticGithubEvent('workflow_dispatch', trigger), true);
+  }
+  assert.equal(isAutomaticGithubEvent('workflow_dispatch', ''), false);
 });
 
 test('a capped run can continue on the next tick without waiting a whole interval', () => {

@@ -44,8 +44,9 @@ function resolvePostCandidateSeriesSlug(): string | null {
   return raw || null;
 }
 
-export function isAutomaticGithubEvent(event = process.env.GITHUB_EVENT_NAME): boolean {
-  return event === 'schedule' || event === 'push';
+export function isAutomaticGithubEvent(event = process.env.GITHUB_EVENT_NAME, trigger = process.env.AUTO_INGEST_TRIGGER): boolean {
+  return event === 'schedule' || event === 'push' ||
+    (event === 'workflow_dispatch' && (trigger === 'new_media' || trigger === 'retry' || trigger === 'resume'));
 }
 
 type TickSummary = {

@@ -76,14 +76,15 @@ export async function reportImport(counts: Counts | 'failed') {
 
 async function main() {
   const event = process.argv[2];
-  const test = event === 'test';
+  const test = event === 'test' || event === 'notification_test';
   const notice = test ? { title: 'France94 Studio', message: 'Import notifications are connected.' }
+    : event === 'check_failed' ? { title: 'France94 · Inbox check failed', message: 'Studio could not check the Drive inbox. It will retry in five minutes.' }
     : event === 'failure' ? failure
     : event === 'success' && process.env.IMPORT_NOTICE ? JSON.parse(process.env.IMPORT_NOTICE) as Notice : null;
   if (!notice) return;
   const result = await deliver(notice);
   if (result === 'sent') console.log('Pushover accepted the notification.');
-  else if (test) process.exitCode = 1;
+  else if (test || event === 'check_failed') process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

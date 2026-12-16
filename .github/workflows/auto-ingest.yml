@@ -1,18 +1,16 @@
 name: auto-ingest
 
 on:
-  schedule:
-    - cron: '2-57/5 * * * *'
-  # Changes to the inbox check run the same detection and ingestion path as cron.
-  push:
-    branches: [main]
-    paths: ['.github/workflows/auto-ingest.yml', 'scripts/check-drive-inbox.ts']
   workflow_dispatch:
     inputs:
       stage:
-        description: 'full | candidates_only | assets_only | notification_test'
+        description: 'full | candidates_only | assets_only | notification_test | check_failed'
         required: false
         default: 'assets_only'
+      trigger:
+        description: 'Studio automatic trigger (leave empty for manual runs)'
+        required: false
+        default: ''
       series_slug:
         description: 'Optional content_series slug to scope candidate generation'
         required: false
@@ -25,11 +23,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  notification-test:
-    # Allow an explicit deployment test on main without touching the Drive inbox.
-    if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.stage == 'notification_test') ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, '[test-pushover]'))
+  notification:
+    if: inputs.stage == 'notification_test' || inputs.stage == 'check_failed'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -39,16 +34,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Send a Pushover test without accessing Drive
+      - name: Notify without accessing Drive
         env:
+          NOTICE_STAGE: ${{ inputs.stage }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
-        run: node --experimental-strip-types scripts/notify-ingest.ts test
+        run: node --experimental-strip-types scripts/notify-ingest.ts "$NOTICE_STAGE"
 
   tick:
-    if: >-
-      inputs.stage != 'notification_test' &&
-      (github.event_name != 'push' || !contains(github.event.head_commit.message, '[test-pushover]'))
+    if: inputs.stage != 'notification_test' && inputs.stage != 'check_failed'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -58,23 +52,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Check Drive inbox
-        id: inbox
-        if: github.event_name != 'workflow_dispatch'
-        timeout-minutes: 2
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
-          GOOGLE_OAUTH_CLIENT_SECRETS_JSON: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRETS_JSON }}
-          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
-        run: node --experimental-strip-types scripts/check-drive-inbox.ts
       - run: npm ci
-        id: install
-        if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
       - name: Process Drive media
         id: media
-        if: steps.install.outcome == 'success'
         # Public repo. Only expose aggregate counters. Details stay in private Studio.
         shell: bash
         run: |
@@ -85,7 +65,7 @@ jobs:
             /^\[auto-ingest\][[:space:]]+(disabled; exiting|skipped_interval_gate:)/ { print "Not due or disabled" }
           '
         env:
-          AUTO_INGEST_TRIGGER: ${{ steps.inbox.outputs.reason }}
+          AUTO_INGEST_TRIGGER: ${{ inputs.trigger }}
           MAX_FULL_VIDEO_ANALYSIS_MB: '400'
           AUTO_INGEST_STAGE: ${{ github.event.inputs.stage || 'assets_only' }}
           POST_CANDIDATE_SERIES_SLUG: ${{ github.event.inputs.series_slug || '' }}
@@ -103,7 +83,7 @@ jobs:
           POST_CANDIDATE_DAILY_TARGET: '2'
           FR94_PROMPT_VERSION: '2026-05-23-v1'
       - name: Mark auto-ingest failed
-        if: failure() && (github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true')
+        if: failure()
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

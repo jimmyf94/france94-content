@@ -236,7 +236,7 @@ export function PipelineSection({
         <>
           <SettingsCard
             title="Auto-ingest"
-            description="GitHub Actions checks Drive every 5 minutes. One new photo, video or audio file starts processing. Scheduled runs never create or publish posts."
+            description="Supabase Cron asks Studio to check Drive every 5 minutes. One new photo, video or audio file starts processing. Scheduled runs never create or publish posts."
           >
             <FieldRow
               label="Auto-ingest"
@@ -340,7 +340,7 @@ export function PipelineSection({
 
             {isIngestOverdue(data) && (
               <p role="status" className="mt-3 text-xs text-[var(--warn)]">
-                Drive inbox checks are overdue. Check that the auto-ingest workflow is enabled in GitHub Actions.
+                Drive inbox checks are overdue. Check the france94-drive-inbox job in Supabase Cron and the latest Studio response.
               </p>
             )}
             {atThreshold && !data.auto_ingest_enabled && (

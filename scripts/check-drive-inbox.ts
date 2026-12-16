@@ -1,7 +1,4 @@
-/** Scheduled preflight. Run with native Node before npm ci. No media downloads or SDKs. */
-import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-
+/** Studio metadata check. No media downloads or SDKs. */
 import { loadOAuthClientSecrets } from './lib/google-oauth-secrets.ts';
 import { isIngestMedia } from './lib/media-type.ts';
 
@@ -11,6 +8,7 @@ type Settings = {
   auto_ingest_enabled: boolean;
   auto_ingest_interval_minutes: number;
   last_run_status: string | null;
+  last_run_started_at: string | null;
   last_run_finished_at: string | null;
   last_run_summary: { asset_stop_reason?: string } | null;
   updated_at: string;
@@ -22,11 +20,11 @@ function required(key: string) {
   return value;
 }
 
-// Never include request URLs, OAuth responses, Drive metadata or raw errors in Actions logs.
-class ProbeError extends Error {}
+// Never include request URLs, OAuth responses, Drive metadata or raw errors in HTTP responses or logs.
+export class ProbeError extends Error {}
 
 async function request(service: string, url: URL | string, init: RequestInit) {
-  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(12_000) });
+  const response = await fetch(url, { ...init, cache: 'no-store', signal: AbortSignal.timeout(12_000) });
   if (!response.ok) throw new ProbeError(`${service} HTTP ${response.status}`);
   return response;
 }
@@ -95,10 +93,10 @@ async function hasBacklog(now: number): Promise<boolean> {
   return (await pending.json()).length > 0;
 }
 
-export async function checkDriveInbox(now = Date.now()) {
+export async function checkDriveInbox(now = Date.now(), dispatchedAt?: string | null) {
   const response = await database('pipeline_settings', {
     singleton: 'eq.true',
-    select: 'auto_ingest_enabled,auto_ingest_interval_minutes,last_run_status,last_run_finished_at,last_run_summary,updated_at',
+    select: 'auto_ingest_enabled,auto_ingest_interval_minutes,last_run_status,last_run_started_at,last_run_finished_at,last_run_summary,updated_at',
   });
   const [settings]: Settings[] = await response.json();
   if (!settings) throw new ProbeError('Missing pipeline settings');
@@ -108,6 +106,11 @@ export async function checkDriveInbox(now = Date.now()) {
   const lastActivity = Date.parse(settings.updated_at);
   const busy = settings.last_run_status === 'running' || settings.last_run_status === 'dispatching';
   if (busy && now - lastActivity < 45 * 60_000) return 'idle';
+
+  // Cover the queue before Actions reports 'running'. Retry a lost dispatch after 15 min.
+  const dispatched = Date.parse(dispatchedAt ?? '');
+  const started = Date.parse(settings.last_run_started_at ?? '');
+  if (now - dispatched < 15 * 60_000 && !(started >= dispatched)) return 'idle';
 
   const reason = settings.last_run_summary?.asset_stop_reason;
   if (reason === 'max_passes' || reason === 'max_runtime') return 'resume';
@@ -125,18 +128,4 @@ export async function checkDriveInbox(now = Date.now()) {
       { updated_at: new Date(now).toISOString() });
   }
   return 'idle';
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    const reason = await checkDriveInbox();
-    console.log('Inbox check:', reason);
-    if (process.env.GITHUB_OUTPUT) {
-      const run = reason !== 'disabled' && reason !== 'idle';
-      appendFileSync(process.env.GITHUB_OUTPUT, `run=${run}\nreason=${reason}\n`);
-    }
-  } catch (error) {
-    console.error('Inbox check failed:', error instanceof ProbeError ? error.message : 'check credentials and connectivity');
-    process.exitCode = 1;
-  }
 }

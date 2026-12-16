@@ -8,4 +8,5 @@ node_modules/
 f94client.json
 **/f94client.json
 *.sql
+!supabase/migrations/20261216141500_drive_inbox_cron.sql
 logs/backfill-nohup.out
