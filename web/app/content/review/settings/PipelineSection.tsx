@@ -236,7 +236,7 @@ export function PipelineSection({
         <>
           <SettingsCard
             title="Auto-ingest"
-            description="GitHub Actions checks hourly and processes media when the selected interval has passed. Scheduled runs never create or publish posts."
+            description="GitHub Actions checks Drive every 5 minutes. One new photo, video or audio file starts processing. Scheduled runs never create or publish posts."
           >
             <FieldRow
               label="Auto-ingest"
@@ -270,7 +270,7 @@ export function PipelineSection({
               </div>
             </FieldRow>
 
-            <FieldRow label="Run interval" hint={`Currently ${formatIntervalLabel(data.auto_ingest_interval_minutes)}`}>
+            <FieldRow label="Retry interval" hint={`Retry unfinished work after ${formatIntervalLabel(data.auto_ingest_interval_minutes)}. New uploads skip this wait.`}>
               <select
                 disabled={saving}
                 value={data.auto_ingest_interval_minutes}
@@ -340,7 +340,7 @@ export function PipelineSection({
 
             {isIngestOverdue(data) && (
               <p role="status" className="mt-3 text-xs text-[var(--warn)]">
-                The automatic run is overdue. Check that the auto-ingest workflow is enabled in GitHub Actions.
+                Drive inbox checks are overdue. Check that the auto-ingest workflow is enabled in GitHub Actions.
               </p>
             )}
             {atThreshold && !data.auto_ingest_enabled && (

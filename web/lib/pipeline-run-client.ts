@@ -18,15 +18,15 @@ export function isPipelineRunBusy(status: string | null | undefined): boolean {
   return status === 'running' || status === 'dispatching';
 }
 
-// Allow one hourly scheduler tick and a further hour for delayed GitHub jobs.
+// Idle checks refresh updated_at at most twice an hour. Allow for GitHub delays.
 export function isIngestOverdue(
-  pipeline: Pick<PipelineRunPayload, 'auto_ingest_enabled' | 'auto_ingest_interval_minutes' |
+  pipeline: Pick<PipelineRunPayload, 'auto_ingest_enabled' |
     'last_run_status' | 'last_run_finished_at' | 'updated_at'>,
   now = Date.now(),
 ): boolean {
   if (!pipeline.auto_ingest_enabled || isPipelineRunBusy(pipeline.last_run_status)) return false;
-  const last = Date.parse(pipeline.last_run_finished_at || pipeline.updated_at);
-  return Number.isFinite(last) && now - last > (pipeline.auto_ingest_interval_minutes + 120) * 60_000;
+  const last = Math.max(Date.parse(pipeline.last_run_finished_at ?? '') || 0, Date.parse(pipeline.updated_at) || 0);
+  return last > 0 && now - last > 90 * 60_000;
 }
 
 export type PipelineRunOptions = {

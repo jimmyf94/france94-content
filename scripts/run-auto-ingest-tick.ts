@@ -114,9 +114,14 @@ async function loadPipeline(supabase: SupabaseClient): Promise<PipelineRow> {
   };
 }
 
-export function shouldSkipIntervalGate(settings: PipelineRow, scheduled = isScheduledGithubEvent()): boolean {
+export function shouldSkipIntervalGate(
+  settings: PipelineRow,
+  scheduled = isScheduledGithubEvent(),
+  trigger = process.env.AUTO_INGEST_TRIGGER,
+): boolean {
   if (!scheduled) return false;
-  // Continue a capped batch on the next hourly tick, even on a long interval.
+  if (trigger === 'new_media') return false;
+  // Continue a capped batch on the next check, even on a long retry interval.
   const reason = settings.last_run_summary?.asset_stop_reason;
   if (reason === 'max_runtime' || reason === 'max_passes') return false;
   const finished = settings.last_run_finished_at;

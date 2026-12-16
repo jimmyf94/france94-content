@@ -18,19 +18,10 @@ import path from 'node:path';
 
 import heicConvert from 'heic-convert';
 
+import type { HeicOriginalFormat } from './media-type.js';
 import { withTempDir } from './video-preprocess.js';
 
-export type HeicOriginalFormat = 'heic' | 'heif';
-
-export function inferHeicFormat(mimeType: string | null | undefined, ext: string | null): HeicOriginalFormat | null {
-  const e = ext?.toLowerCase() ?? '';
-  if (e === 'heic') return 'heic';
-  if (e === 'heif') return 'heif';
-  const m = (mimeType ?? '').toLowerCase().trim();
-  if (m === 'image/heic') return 'heic';
-  if (m === 'image/heif') return 'heif';
-  return null;
-}
+export { inferHeicFormat, type HeicOriginalFormat } from './media-type.js';
 
 function errBrief(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);

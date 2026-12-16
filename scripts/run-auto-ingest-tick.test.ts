@@ -73,6 +73,8 @@ test('a capped run can continue on the next tick without waiting a whole interva
   };
   assert.equal(shouldSkipIntervalGate(settings, true), true);
   assert.equal(shouldSkipIntervalGate(settings, false), false);
+  assert.equal(shouldSkipIntervalGate(settings, true, 'new_media'), false);
+  assert.equal(shouldSkipIntervalGate(settings, true, 'retry'), true);
   for (const reason of ['max_runtime', 'max_passes'] as const) {
     assert.equal(shouldSkipIntervalGate({ ...settings, last_run_summary: {asset_stop_reason: reason} }, true), false);
   }

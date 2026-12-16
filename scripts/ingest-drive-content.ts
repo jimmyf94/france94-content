@@ -7,11 +7,10 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { drive_v3 } from 'googleapis';
 
 import { DRIVE_FILE_METADATA_FIELDS } from './lib/drive-media-download.js';
-import { inferHeicFormat } from './lib/heic-normalize.js';
 import { getDriveClient } from './lib/google-drive-auth.js';
-import { inferMediaType } from './lib/media-type.js';
+import { fileExtension, inferHeicFormat, inferMediaType, isIngestMedia } from './lib/media-type.js';
 
-export { getDriveClient };
+export { fileExtension, getDriveClient, isIngestMedia };
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
@@ -169,12 +168,6 @@ export async function listDriveFiles(
   return out;
 }
 
-export function fileExtension(filename: string): string | null {
-  const i = filename.lastIndexOf('.');
-  if (i <= 0 || i === filename.length - 1) return null;
-  return filename.slice(i + 1).toLowerCase();
-}
-
 export async function assetExists(
   supabase: SupabaseClient,
   driveFileId: string,
@@ -276,11 +269,6 @@ export type IngestDriveFolderSummary = {
   skipped: number;
   errors: number;
 };
-
-export function isIngestMedia(file: drive_v3.Schema$File): boolean {
-  return ['image', 'video', 'audio'].includes(inferMediaType(file.mimeType)) ||
-    inferHeicFormat(file.mimeType, fileExtension(file.name ?? '')) != null;
-}
 
 export async function checkDriveFolders(drive: drive_v3.Drive, inbox: string, destination: string) {
   if (inbox === destination) throw new Error('Inbox and processed folders must be different');

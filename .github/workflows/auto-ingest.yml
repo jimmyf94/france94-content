@@ -2,7 +2,7 @@ name: auto-ingest
 
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '2-57/5 * * * *'
   workflow_dispatch:
     inputs:
       stage:
@@ -16,6 +16,8 @@ on:
 
 concurrency:
   group: auto-ingest
+  # Don't let an inbox poll replace a pending manual run during a long import.
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -29,9 +31,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
+      - name: Check Drive inbox
+        id: inbox
+        if: github.event_name == 'schedule'
+        timeout-minutes: 2
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          GOOGLE_OAUTH_CLIENT_SECRETS_JSON: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRETS_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+        run: node --experimental-strip-types scripts/check-drive-inbox.ts
       - run: npm ci
+        if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
       - name: Process Drive media
+        if: github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true'
         # Public repo. Only expose aggregate counters. Details stay in private Studio.
         shell: bash
         run: |
@@ -42,6 +56,7 @@ jobs:
             /^\[auto-ingest\][[:space:]]+(disabled; exiting|skipped_interval_gate:)/ { print "Not due or disabled" }
           '
         env:
+          AUTO_INGEST_TRIGGER: ${{ steps.inbox.outputs.reason }}
           MAX_FULL_VIDEO_ANALYSIS_MB: '400'
           AUTO_INGEST_STAGE: ${{ github.event.inputs.stage || 'assets_only' }}
           POST_CANDIDATE_SERIES_SLUG: ${{ github.event.inputs.series_slug || '' }}
@@ -59,7 +74,7 @@ jobs:
           POST_CANDIDATE_DAILY_TARGET: '2'
           FR94_PROMPT_VERSION: '2026-05-23-v1'
       - name: Mark auto-ingest failed
-        if: failure()
+        if: failure() && (github.event_name == 'workflow_dispatch' || steps.inbox.outputs.run == 'true')
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
