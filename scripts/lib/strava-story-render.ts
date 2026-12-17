@@ -10,6 +10,8 @@ import { probeVideo, withTempDir } from './video-preprocess.js';
 
 const WIDTH = 1080;
 const HEIGHT = 1920;
+// Keep a small gutter on each side when a wide stats strip reaches the frame limit.
+const MAX_OVERLAY_WIDTH = WIDTH - 2 * 12;
 // Leave space below the recap for native stickers, above Instagram's own controls.
 const RECAP_BOTTOM = 1380;
 const run = promisify(execFile);
@@ -29,10 +31,10 @@ async function storyLayer({ overlayPath, discipline, recolor }: StoryInputs): Pr
   const meta = await png.metadata();
   if (meta.format !== 'png' || !meta.hasAlpha) throw new Error('Expected a transparent recap PNG');
 
-  const scale = discipline === 'Cycling' || discipline === 'Running' ? 1.15 : 1;
+  const scale = discipline === 'Cycling' || discipline === 'Running' ? 1.15 ** 2 : 1;
   const { data, info } = await png
     .trim({ background: '#00000000', threshold: 1, lineArt: true })
-    .resize(Math.round(900 * scale), Math.round(800 * scale), { fit: 'inside' })
+    .resize(Math.min(MAX_OVERLAY_WIDTH, Math.round(900 * scale)), Math.round(800 * scale), { fit: 'inside' })
     .toColourspace('srgb')
     .ensureAlpha()
     .raw()

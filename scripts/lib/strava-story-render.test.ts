@@ -31,7 +31,7 @@ async function artworkBounds(file: string) {
   return [info.width, info.height, -info.trimOffsetLeft!, -info.trimOffsetTop! + info.height];
 }
 
-test('only bike and run photos enlarge the overlay by 15%, centered above the sticker area', async () => {
+test('bike and run overlays grow to 1058 px tall or leave 12 px side margins, with sticker space below', async () => {
   await withTempDir('story-scale-', async dir => {
     const sourcePath = path.join(dir, 'source.jpg');
     const outputPath = path.join(dir, 'story.jpg');
@@ -40,7 +40,8 @@ test('only bike and run photos enlarge the overlay by 15%, centered above the st
     await sharp(wide).rotate(90).toFile(tall);
     await sharp({ create: { width: 108, height: 192, channels: 3, background: 'black' } }).jpeg().toFile(sourcePath);
     for (const [discipline, overlayPath, width, height] of [
-      ['Cycling', wide, 1035, 518], ['Running', tall, 460, 920],
+      ['Cycling', tall, 529, 1058], ['Running', tall, 529, 1058],
+      ['Cycling', wide, 1056, 528], ['Running', wide, 1056, 528],
       ['Swimming', tall, 400, 800], ['Strength', wide, 900, 450],
     ] as const) {
       await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', discipline });
@@ -123,7 +124,7 @@ test('video preserves audio, strips location, clips to 15s and keeps the overlay
     assert.ok((await stat(outputPath)).size < 30_000_000);
     const frame = path.join(dir, 'frame.png');
     await ffmpeg('-ss', '14.8', '-i', outputPath, '-frames:v', '1', frame);
-    assert.deepEqual(await artworkBounds(frame), [1035, 518, 22, 1380]);
+    assert.deepEqual(await artworkBounds(frame), [1056, 528, 12, 1380]);
     const ink = await pixel(frame, 540, 960);
     assert.ok(ink[0] > 230 && Math.abs(ink[1] - 82) < 15 && ink[2] < 15);
     assert.ok((await pixel(frame, 540, 1100)).every(channel => channel < 10));
@@ -145,6 +146,7 @@ test('silent rotated clips stay short and play upright', async () => {
     await ffmpeg('-i', outputPath, '-frames:v', '1', frame);
     const [red, green] = await pixel(frame, 540, 300);
     assert.ok(red > 220 && green < 20);
-    assert.ok((await pixel(frame, 40, 1050))[0] > 230);
+    assert.ok((await pixel(frame, 16, 1050))[0] > 230);
+    assert.ok((await pixel(frame, 6, 1050))[0] < 10);
   });
 });
