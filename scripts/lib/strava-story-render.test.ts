@@ -12,10 +12,10 @@ import { probeVideo, withTempDir } from './video-preprocess.js';
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const ffmpeg = (...args: string[]) => promisify(execFile)(bin, ['-loglevel', 'error', ...args]);
 
-async function overlay(dir: string, color = 'white') {
+async function overlay(dir: string, color = '#FC5200', opacity = 1) {
   const file = path.join(dir, 'recap.png');
   await sharp(Buffer.from(`<svg width="2048" height="1024" xmlns="http://www.w3.org/2000/svg">
-    <path d="M124 12h1800v900H124z M324 212v500h1400V212z" fill="${color}" fill-rule="evenodd"/>
+    <path d="M124 12h1800v900H124z M324 212v500h1400V212z" fill="${color}" fill-opacity="${opacity}" fill-rule="evenodd"/>
   </svg>`)).png().toFile(file);
   return file;
 }
@@ -36,9 +36,25 @@ test('photo uses EXIF rotation, respects PNG alpha, and reserves sticker space',
     assert.deepEqual([meta.width, meta.height, meta.format, meta.orientation], [1080, 1920, 'jpeg', undefined]);
     const [red, green] = await pixel(outputPath, 540, 300);
     assert.ok(red > 220 && green < 20);
-    assert.ok((await pixel(outputPath, 540, 960))[0] > 240);
-    assert.ok((await pixel(outputPath, 540, 1100))[0] < 130);
-    assert.ok((await pixel(outputPath, 540, 1450))[0] < 160);
+    const ink = await pixel(outputPath, 540, 960);
+    assert.ok(ink[0] > 245 && Math.abs(ink[1] - 82) < 5 && ink[2] < 5);
+    assert.ok((await pixel(outputPath, 540, 1100)).every(channel => channel > 250));
+    assert.ok((await pixel(outputPath, 540, 1450)).every(channel => channel > 250));
+  });
+});
+
+test('monochrome stats use orange ink without changing their opacity', async () => {
+  await withTempDir('story-stats-', async dir => {
+    const sourcePath = path.join(dir, 'source.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    await sharp({ create: { width: 108, height: 192, channels: 3, background: 'white' } }).jpeg().toFile(sourcePath);
+    for (const color of ['white', 'black']) {
+      const overlayPath = await overlay(dir, color, 0.5);
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolorOrange: true });
+      const [r, g, b] = await pixel(outputPath, 540, 960);
+      assert.ok(r > 248 && Math.abs(g - 168) < 5 && Math.abs(b - 127) < 5);
+      assert.ok((await pixel(outputPath, 540, 1100)).every(channel => channel > 250));
+    }
   });
 });
 
@@ -60,15 +76,16 @@ test('video preserves audio, strips location, clips to 15s and keeps the overlay
     await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=10:d=16',
       '-f', 'lavfi', '-i', 'sine=frequency=440:duration=16', '-metadata', 'location=+48.86+002.35/',
       '-c:v', 'libx264', '-c:a', 'aac', sourcePath);
-    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir, 'black'), mediaType: 'video' });
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video' });
     const result = await probeVideo(outputPath);
     assert.deepEqual([result.width, result.height, result.hasAudio, result.latitude], [1080, 1920, true, null]);
     assert.equal(result.durationSeconds, 15);
     assert.ok((await stat(outputPath)).size < 30_000_000);
     const frame = path.join(dir, 'frame.png');
     await ffmpeg('-ss', '14.8', '-i', outputPath, '-frames:v', '1', frame);
-    assert.ok((await pixel(frame, 540, 960))[0] < 20);
-    assert.ok((await pixel(frame, 540, 1100))[0] > 160);
+    const ink = await pixel(frame, 540, 960);
+    assert.ok(ink[0] > 230 && Math.abs(ink[1] - 82) < 15 && ink[2] < 15);
+    assert.ok((await pixel(frame, 540, 1100)).every(channel => channel < 10));
   });
 });
 

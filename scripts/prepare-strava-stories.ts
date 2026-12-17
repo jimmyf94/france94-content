@@ -17,7 +17,7 @@ export type StoryMatch = {
   root_id: string; folder_id: string; overlay_id: string; filename: string;
   asset_id: string; drive_file_id: string; media_type: 'image' | 'video';
   id: string | null; status: 'rendering' | 'ready' | null; attempts: number | null;
-  discipline: string; distance_m: number | null;
+  discipline: string; distance_m: number | null; refresh_requested: boolean;
 };
 
 const drafts = 'strava_story_drafts';
@@ -38,7 +38,11 @@ async function render(drive: drive_v3.Drive, match: StoryMatch): Promise<Buffer>
     const outputPath = join(dir, match.media_type === 'image' ? 'story.jpg' : 'story.mp4');
     await writeFile(overlayPath, await fetchDriveFileMedia(drive, match.overlay_id, 10 * 1024 * 1024));
     await writeFile(sourcePath, await fetchDriveFileMedia(drive, match.drive_file_id, maxAnalysisFileBytes()));
-    await renderStravaStory({ sourcePath, overlayPath, outputPath, mediaType: match.media_type });
+    await renderStravaStory({
+      sourcePath, overlayPath, outputPath, mediaType: match.media_type,
+      // Stats-only exports (e.g. pool swims) often have only a monochrome variant.
+      recolorOrange: !match.filename.endsWith('_orange.png'),
+    });
     return readFile(outputPath);
   });
 }
@@ -76,7 +80,7 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
       const lease = await claim(db, row);
       if (!lease) continue;
       const { id, attempt } = lease;
-      if (row.status !== 'ready') {
+      if (row.status !== 'ready' || row.refresh_requested) {
         step = 'compose';
         const bytes = await compose(row);
         const video = row.media_type === 'video';
@@ -85,8 +89,11 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
           contentType: video ? 'video/mp4' : 'image/jpeg', upsert: true, cacheControl: '0',
         });
         if (upload.error) throw upload.error;
-        const saved = await db.from(drafts).update({ status: 'ready' })
-          .eq('id', id).eq('attempts', attempt).eq('status', 'rendering').select('id').single();
+        // A refresh replaces the object in place. Keep the existing review link
+        // live until upload succeeds, then notify once for the new version.
+        const saved = await db.from(drafts).update({
+          status: 'ready', ...(row.refresh_requested ? { refresh_requested: false, notified_at: null } : {}),
+        }).eq('id', id).eq('attempts', attempt).eq('status', row.status ?? 'rendering').select('id').single();
         if (saved.error) throw saved.error;
         result.rendered++;
       }

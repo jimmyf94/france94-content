@@ -9,11 +9,11 @@ const match: StoryMatch = {
   activity_id: 104, export_revision: 'rev', activity_date: '2026-12-16', discipline: 'Cycling',
   root_id: 'private-root', folder_id: 'folder', overlay_id: 'png', filename: 'private.png',
   asset_id: 'asset', drive_file_id: 'source', media_type: 'video', distance_m: 58006.9,
-  id: null, status: null, attempts: null,
+  id: null, status: null, attempts: null, refresh_requested: false,
 };
 
 function setup(t: TestContext, options: {
-  retry?: boolean; taken?: boolean; withdrawn?: boolean; uploadFailed?: boolean; rejected?: boolean;
+  retry?: boolean; refresh?: boolean; taken?: boolean; withdrawn?: boolean; uploadFailed?: boolean; rejected?: boolean;
 } = {}) {
   const calls: string[] = [];
   const previous = { ...process.env };
@@ -21,7 +21,8 @@ function setup(t: TestContext, options: {
   Object.assign(process.env, {
     PUSHOVER_APP_TOKEN: 'test', PUSHOVER_USER_KEY: 'test', GITHUB_REPOSITORY: 'example/content', GITHUB_RUN_ID: '99',
   });
-  const row = options.retry ? { ...match, id, status: 'ready', attempts: 1 } : match;
+  const row = options.retry || options.refresh
+    ? { ...match, id, status: 'ready', attempts: 1, refresh_requested: !!options.refresh } : match;
   const unexpected: string[] = [];
   let notification: URLSearchParams | undefined;
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
@@ -48,10 +49,16 @@ function setup(t: TestContext, options: {
           return Response.json([{ id }]);
         }
         if (body.next_attempt_at && searchParams.get('attempts') === 'eq.1') {
+          if (options.refresh) assert.equal(body.status, 'ready');
           calls.push('retry');
           return Response.json([{ id }]);
         }
         if (body.status === 'ready' || body.notified_at) {
+          if (options.refresh && body.status === 'ready') {
+            assert.equal(searchParams.get('status'), 'eq.ready');
+            assert.equal(body.refresh_requested, false);
+            assert.equal(body.notified_at, null);
+          }
           calls.push(body.notified_at ? 'receipt' : 'ready');
           return Response.json({ id });
         }
@@ -110,3 +117,15 @@ for (const rejected of [true, false]) {
     assert.deepEqual(calls, ['retry', 'verify', 'notify', ...(rejected ? [] : ['receipt'])]);
   });
 }
+
+test('a visual refresh keeps the draft ready and alerts only after the new upload', async t => {
+  const { calls, run } = setup(t, { refresh: true });
+  assert.deepEqual(await run(), { rendered: 1, notified: 1, failed: 0 });
+  assert.deepEqual(calls, ['retry', 'render', 'upload', 'ready', 'verify', 'notify', 'receipt']);
+});
+
+test('a failed refresh leaves the existing draft and notification intact', async t => {
+  const { calls, run } = setup(t, { refresh: true, uploadFailed: true });
+  assert.equal((await run()).failed, 1);
+  assert.deepEqual(calls, ['retry', 'render', 'upload']);
+});

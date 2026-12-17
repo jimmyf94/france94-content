@@ -19,10 +19,11 @@ type StoryInputs = {
   overlayPath: string;
   outputPath: string;
   mediaType: 'image' | 'video';
+  recolorOrange?: boolean;
 };
 
 /** One transparent layer shared by the photo and video renderers. */
-async function storyLayer(overlayPath: string): Promise<Buffer> {
+async function storyLayer(overlayPath: string, recolorOrange = false): Promise<Buffer> {
   const png = sharp(overlayPath, { limitInputPixels: 4096 * 4096 });
   const meta = await png.metadata();
   if (meta.format !== 'png' || !meta.hasAlpha) throw new Error('Expected a transparent recap PNG');
@@ -35,40 +36,33 @@ async function storyLayer(overlayPath: string): Promise<Buffer> {
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  // Measure the artwork only. Transparent pixels shouldn't affect the contrast choice.
-  let weight = 0;
-  let luma = 0;
+  // Some stats exports have only monochrome artwork. Keep its exact alpha,
+  // including antialiased edges and translucent details.
+  let hasInk = false;
   for (let i = 0; i < data.length; i += 4) {
-    const alpha = data[i + 3];
-    weight += alpha;
-    luma += alpha * (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+    if (!data[i + 3]) continue;
+    hasInk = true;
+    if (!recolorOrange) break;
+    data[i] = 0xfc;
+    data[i + 1] = 0x52;
+    data[i + 2] = 0;
   }
-  if (!weight) throw new Error('Empty recap PNG');
-  // White and Strava orange benefit from dark backing. Use a stronger fade for
-  // the medium-brightness orange / red variants than for pure black and white.
-  const brightness = luma / weight;
-  const lightInk = brightness >= 105;
-  const tint = lightInk ? '#06101c' : '#fcfbf7';
-  const opacity = brightness > 40 && brightness < 180 ? 0.88 : lightInk ? 0.62 : 0.78;
-  const top = RECAP_BOTTOM - info.height;
-  const gradient = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}">
-    <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="${HEIGHT}">
-      <stop offset="${(top - 400) / HEIGHT}" stop-color="${tint}" stop-opacity="0"/>
-      <stop offset="${top / HEIGHT}" stop-color="${tint}" stop-opacity="${opacity}"/>
-      <stop offset="${RECAP_BOTTOM / HEIGHT}" stop-color="${tint}" stop-opacity="${opacity}"/>
-      <stop offset="1" stop-color="${tint}" stop-opacity="0.22"/>
-    </linearGradient>
-    <rect width="100%" height="100%" fill="url(#fade)"/>
-  </svg>`);
+  if (!hasInk) throw new Error('Empty recap PNG');
+
+  const left = Math.floor((WIDTH - info.width) / 2);
   const raw = { width: info.width, height: info.height, channels: info.channels };
-  return sharp(gradient)
-    .composite([{ input: data, raw, left: Math.floor((WIDTH - info.width) / 2), top }])
+  return sharp(data, { raw })
+    .extend({
+      left, right: WIDTH - left - info.width,
+      top: RECAP_BOTTOM - info.height, bottom: HEIGHT - RECAP_BOTTOM,
+      background: '#00000000',
+    })
     .png()
     .toBuffer();
 }
 
 export async function renderStravaStory(opts: StoryInputs): Promise<void> {
-  const layer = await storyLayer(opts.overlayPath);
+  const layer = await storyLayer(opts.overlayPath, opts.recolorOrange);
   if (opts.mediaType === 'image') {
     await sharp(opts.sourcePath)
       .autoOrient()

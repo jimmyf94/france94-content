@@ -11,4 +11,5 @@ f94client.json
 !supabase/migrations/20261216141500_drive_inbox_cron.sql
 logs/backfill-nohup.out
 !supabase/migrations/20261217090000_strava_story_drafts.sql
+!supabase/migrations/20261217093200_strava_story_orange.sql
 !supabase/tests/strava_story_drafts.sql

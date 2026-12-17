@@ -30,6 +30,7 @@ create table public.content_assets (
 );
 grant select on all tables in schema public to service_role;
 \ir ../migrations/20261217090000_strava_story_drafts.sql
+\ir ../migrations/20261217093200_strava_story_orange.sql
 
 -- Substitute only the private folder fingerprint inside this transaction.
 do $$ begin
@@ -48,7 +49,8 @@ insert into workout_overlay_gallery values (42,gen_random_uuid(),current_date+ti
 insert into workout_route_exports
 select id,revision,current_date,'exported',null,
   jsonb_build_object('root','fixture-root','folder','day','stem',stem,'files',
-    jsonb_build_object(stem||'_stats_white.png','stats',stem||'_recap_white.png','recap',
+    jsonb_build_object(stem||'_stats_white.png','stats',stem||'_recap_white.png','white',
+                       stem||'_recap_orange.png','recap',
                        stem||'_recap_red.png','red',stem||'_recap_white.svg','svg'))
 from workout_overlay_gallery, (select 'S01_'||current_date||'_Cycling_12km_42' as stem) s;
 insert into content_assets (drive_file_id,capture_time,quality_score) values
@@ -77,6 +79,10 @@ do $$ begin
   assert (select not due from strava_story_matches), 'dismissal cancels delivery';
   update strava_story_drafts set status='ready', notified_at=now();
   assert (select not due from strava_story_matches), 'sent notices must not repeat';
+  update strava_story_drafts set refresh_requested=true;
+  assert (select due and status='ready' and not needs_notice from strava_story_matches),
+    'the current preview stays available until a replacement is ready';
+  update strava_story_drafts set refresh_requested=false;
   begin
     insert into strava_story_drafts (activity_id,asset_id,export_revision)
       select 42,id,gen_random_uuid() from content_assets where drive_file_id='closer';
@@ -105,6 +111,8 @@ do $$ begin
   update strava_story_drafts set status='shared';
   assert not exists(select from strava_story_matches), 'never regenerate a posted Story';
   delete from strava_story_drafts;
+  update workout_route_exports set drive=drive #- array['files',(drive->>'stem')||'_recap_orange.png'];
+  assert (select overlay_id='white' and layout='recap' from strava_story_matches), 'monochrome fallback preserves layout';
   update workout_route_exports set drive=drive #- array['files',(drive->>'stem')||'_recap_white.png'];
   update workout_route_exports set drive=drive #- array['files',(drive->>'stem')||'_recap_red.png'];
   assert (select layout='stats' and overlay_id='stats' from strava_story_matches), 'stats-only overlay fallback';
