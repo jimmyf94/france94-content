@@ -69,6 +69,14 @@ On iPhone, expand the notification and choose **Open in Google Drive** for a sin
 
 The worker only passes a boolean through Actions outputs. A temporary file on the same runner transfers the private message to the Pushover step and is removed when read. Empty checks and candidate-only runs stay silent. Import failures trigger an alert. If Drive checks fail, Studio requests an alert through Actions at most once per hour. If Studio or GitHub dispatch itself is down, check Supabase for the HTTP error. Delivery failures leave the ingestion result unchanged.
 
+## Strava Stories
+
+Open **Stories** in Studio or follow the Pushover link to a specific draft. Review the crop and sound. Use **Share file…** on iPhone or download the file, then choose Stories on your personal Instagram account. Add the native **Mention** sticker for `@france94tri` and **Link** sticker for `https://france94.fr`. The two Copy buttons supply the values. Instagram's [publishing API](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media) cannot create link stickers. **Mark as posted** records your confirmation in this queue only. Sharing, downloading, dismissing and reopening never submit anything to Instagram.
+
+The existing five-minute inbox poll checks for matches when no ingest dispatch is needed. It reads the Strava export registry for the configured Drive root and checks processed Studio media by capture day and discipline. It skips uncertain dates, ineligible media, weekly exports and private workouts. The 48-hour window applies to new matches and alerts. Existing drafts remain available while their source and overlay are eligible. The worker prefers a white recap or stats PNG, checks the Drive folder and file, center-crops to 1080 × 1920, and preserves up to the first 15 seconds of video with sound. Each workout gets one private draft. Changing overlay revisions refreshes an open recent draft without repeating a successful notification.
+
+Apply `supabase/migrations/20261217090000_strava_story_drafts.sql` once after the inbox migration and the training app's workout overlay tables. Deploy the Studio and `.github/workflows/strava-stories.yml` to the same branch. The workflow reuses the ingest Google, Supabase and Pushover secrets. It has no Instagram credentials. Turning off Auto-ingest pauses scheduled checks. To inspect pending work, query `select activity_date, discipline, media_type, status, attempts from public.strava_story_matches where due`. A manual run of **strava-stories** or `npm run prepare:stories` will render pending drafts and send real notifications. Failed runs retry with backoff. Media stays in the private `strava-stories` bucket and Studio issues ten-minute signed URLs.
+
 ## Access (Google sign-in)
 
 Protected routes require a Supabase session from **Google OAuth**:

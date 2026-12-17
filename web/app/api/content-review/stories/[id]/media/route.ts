@@ -1,0 +1,29 @@
+import { type NextRequest, NextResponse } from 'next/server';
+
+import { assertReviewAuthorized } from '@/lib/review-auth';
+import { isStoryId, storyResponse } from '@/lib/strava-stories';
+import { getSupabaseServiceRole } from '@/lib/supabase-server';
+
+export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const denied = assertReviewAuthorized(req);
+  if (denied) return denied;
+  const { id } = await params;
+  if (!isStoryId(id)) return storyResponse({ error: 'Invalid Story' }, 400);
+
+  const db = getSupabaseServiceRole();
+  const { data, error } = await db.from('strava_story_matches')
+    .select('id,activity_date,media_type').eq('id', id).in('status', ['ready', 'shared', 'dismissed']).maybeSingle();
+  if (error) return storyResponse({ error: 'Could not load Story' }, 503);
+  if (!data) return storyResponse({ error: 'Story unavailable' }, 404);
+
+  const extension = data.media_type === 'video' ? '.mp4' : '.jpg';
+  const download = req.nextUrl.searchParams.get('download') === '1';
+  const signed = await db.storage.from('strava-stories').createSignedUrl(data.id + extension, 600,
+    download ? { download: 'France94-' + data.activity_date + '-' + data.id + extension } : {});
+  if (!signed.data?.signedUrl) return storyResponse({ error: 'Story media unavailable' }, 503);
+
+  const res = NextResponse.redirect(signed.data.signedUrl, 307);
+  res.headers.set('Cache-Control', 'private, no-store');
+  res.headers.set('Referrer-Policy', 'no-referrer');
+  return res;
+}

@@ -45,6 +45,7 @@ export async function middleware(req: NextRequest) {
 
 export const config = {
   matcher: [
+    '/content/stories/:path*',
     '/content/review',
     '/content/review/:path*',
     '/content/assets',

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { readJsonResponse } from '@/lib/read-json-response';
 import { countActivePublishingJobs } from '@/lib/publishing-publish-feedback';
@@ -23,6 +23,7 @@ import {
 const PRIMARY_TABS = [
   { label: 'Strategy', href: '/content/strategy' },
   { label: 'Review', href: '/content/review' },
+  { label: 'Stories', href: '/content/stories' },
   { label: 'Publishing', href: '/content/publishing' },
   { label: 'Feedback', href: '/content/feedback' },
 ] as const;
@@ -239,6 +240,11 @@ function iconBtnClass(extra = ''): string {
 
 export function ContentNav() {
   const pathname = usePathname() ?? '';
+  const activeTab = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    // Narrow screens can hide the active tab when opening a Story notification.
+    activeTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [pathname]);
   const [pipelineOn, setPipelineOn] = useState<boolean | null>(null);
   const [scheduleCount, setScheduleCount] = useState(0);
   const [activePublishingCount, setActivePublishingCount] = useState(0);
@@ -347,6 +353,8 @@ export function ContentNav() {
                 <Link
                   key={tab.href}
                   href={tab.href}
+                  aria-current={active ? 'page' : undefined}
+                  ref={active ? activeTab : undefined}
                   className={`shrink-0 rounded-md px-3 py-2 text-sm transition-colors lg:py-1.5 ${
                     active
                       ? 'bg-[var(--surface-2)] font-medium text-[var(--text)]'

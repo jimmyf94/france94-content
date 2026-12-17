@@ -7,6 +7,7 @@ import { POST } from '../app/api/cron/drive-inbox/route.js';
 function setup(t: TestContext, options: {
   photo?: boolean; githubError?: boolean; driveError?: boolean; alerted?: boolean;
   dispatched?: boolean; started?: boolean; expired?: boolean;
+  stories?: boolean; storyDispatched?: boolean;
 } = {}) {
   Object.assign(process.env, {
     GOOGLE_OAUTH_CLIENT_SECRETS_JSON: JSON.stringify({ installed: { client_id: 'test', client_secret: 'test' } }),
@@ -33,7 +34,8 @@ function setup(t: TestContext, options: {
         }
         claimed = true;
         return Response.json([{request_id: 7, dispatched_at: options.dispatched ? recent : null,
-          alerted_at: options.alerted ? recent : null}]);
+          alerted_at: options.alerted ? recent : null,
+          stories_dispatched_at: options.storyDispatched ? recent : null}]);
       }
       assert.equal(searchParams.get('request_id'), 'eq.7');
       calls.push(...Object.keys(body));
@@ -52,6 +54,17 @@ function setup(t: TestContext, options: {
       return Response.json({ files: options.photo ? [{id:'photo', mimeType:'image/jpeg'}] : [] });
     }
     if (pathname === '/rest/v1/content_assets') return Response.json([]);
+    if (pathname === '/rest/v1/strava_story_matches') {
+      assert.equal(searchParams.get('due'), 'eq.true');
+      assert.equal(searchParams.get('limit'), '1');
+      calls.push('stories');
+      return Response.json(options.stories ? [{ activity_id: 1 }] : []);
+    }
+    if (pathname === '/repos/example/content/actions/workflows/strava-stories.yml/dispatches') {
+      assert.deepEqual(JSON.parse(String(init.body)), { ref: 'main' });
+      calls.push('prepare');
+      return new Response(null, {status: options.githubError ? 403 : 204});
+    }
     assert.equal(pathname, '/repos/example/content/actions/workflows/auto-ingest.yml/dispatches');
     const { inputs, ref } = JSON.parse(String(init.body));
     assert.equal(ref, 'main');
@@ -69,7 +82,7 @@ test('invalid, expired and replayed tickets cannot start a second check', async 
   assert.equal((await post('')).status, 401);
   assert.equal((await post(randomUUID())).status, 401);
   assert.deepEqual((await Promise.all([post(), post()])).map(r => r.status).sort(), [200, 401]);
-  assert.deepEqual(calls, ['settings', 'drive']);
+  assert.deepEqual(calls, ['settings', 'drive', 'stories']);
 });
 
 test('reject expired ticket before accessing Drive', async t => {
@@ -87,7 +100,25 @@ test('one JPEG dispatches only the asset worker even within the retry interval',
 test('queued worker suppresses a duplicate dispatch', async t => {
   const { calls, post } = setup(t, { photo: true, dispatched: true });
   assert.equal((await post()).status, 200);
-  assert.deepEqual(calls, ['settings']);
+  assert.deepEqual(calls, ['settings', 'stories']);
+});
+
+test('a later overlay starts Story preparation without a new inbox upload', async t => {
+  const { calls, post } = setup(t, { stories: true });
+  assert.equal((await post()).status, 202);
+  assert.deepEqual(calls, ['settings', 'drive', 'stories', 'prepare', 'stories_dispatched_at']);
+});
+
+test('recently queued Stories do not dispatch a second worker', async t => {
+  const { calls, post } = setup(t, { stories: true, storyDispatched: true });
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(calls, ['settings', 'drive']);
+});
+
+test('a rejected Story dispatch remains eligible for retry', async t => {
+  const { calls, post } = setup(t, { stories: true, githubError: true });
+  assert.equal((await post()).status, 502);
+  assert.deepEqual(calls, ['settings', 'drive', 'stories', 'prepare']);
 });
 
 test('a failed dispatch leaves the next poll free to retry', async t => {

@@ -22,11 +22,11 @@ export async function POST(request: Request) {
     .eq('singleton', true)
     .eq('ticket_hash', createHash('sha256').update(ticket).digest('hex'))
     .gte('issued_at', new Date(now - 90_000).toISOString())
-    .select('request_id, dispatched_at, alerted_at').maybeSingle();
+    .select('*').maybeSingle();
   if (error) return failed('Ticket verification failed');
   if (!poll) return unauthorized();
 
-  const record = (key: 'dispatched_at' | 'alerted_at') => db.from('drive_inbox_poll')
+  const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at') => db.from('drive_inbox_poll')
     .update({ [key]: new Date(now).toISOString() }).eq('request_id', poll.request_id);
   const dispatch = (inputs: Record<string, string>) =>
     dispatchGithubWorkflow('auto-ingest.yml', inputs).catch(() => null);
@@ -42,7 +42,24 @@ export async function POST(request: Request) {
     }
     return failed(e instanceof ProbeError ? e.message : 'Check Drive configuration and connectivity');
   }
-  if (trigger === 'idle' || trigger === 'disabled') return Response.json({ result: trigger });
+  if (trigger === 'disabled') return Response.json({ result: trigger });
+  if (trigger === 'idle') {
+    // Keep the existing inbox operational during deploys, before the Story migration.
+    // A media batch takes priority. An idle poll also catches overlays that arrive later.
+    const lastStoryDispatch = Date.parse(poll.stories_dispatched_at);
+    if ('stories_dispatched_at' in poll && (!lastStoryDispatch || now - lastStoryDispatch >= 10 * 60_000)) {
+      const { data: due, error: checkError } = await db.from('strava_story_matches')
+        .select('activity_id').eq('due', true).limit(1);
+      if (checkError) return failed('Could not check Story matches');
+      if (due?.length) {
+        const job = await dispatchGithubWorkflow('strava-stories.yml').catch(() => null);
+        if (!job?.ok) return failed('Could not dispatch Story preparation');
+        if ((await record('stories_dispatched_at')).error) return failed('Could not save Story dispatch time');
+        return Response.json({ result: 'stories' }, { status: 202 });
+      }
+    }
+    return Response.json({ result: trigger });
+  }
 
   const result = await dispatch({ stage: 'assets_only', trigger });
   if (!result) return failed('GitHub unavailable');

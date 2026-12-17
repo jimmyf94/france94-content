@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import ffmpegStatic from 'ffmpeg-static';
+import sharp from 'sharp';
+import { renderStravaStory } from './strava-story-render.js';
+import { probeVideo, withTempDir } from './video-preprocess.js';
+
+const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
+const ffmpeg = (...args: string[]) => promisify(execFile)(bin, ['-loglevel', 'error', ...args]);
+
+async function overlay(dir: string, color = 'white') {
+  const file = path.join(dir, 'recap.png');
+  await sharp(Buffer.from(`<svg width="2048" height="1024" xmlns="http://www.w3.org/2000/svg">
+    <path d="M124 12h1800v900H124z M324 212v500h1400V212z" fill="${color}" fill-rule="evenodd"/>
+  </svg>`)).png().toFile(file);
+  return file;
+}
+
+async function pixel(file: string, left: number, top: number) {
+  return sharp(file).extract({ left, top, width: 1, height: 1 }).raw().toBuffer();
+}
+
+test('photo uses EXIF rotation, respects PNG alpha, and reserves sticker space', async () => {
+  await withTempDir('story-photo-', async dir => {
+    const sourcePath = path.join(dir, 'photo.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    await sharp(Buffer.from(`<svg width="320" height="180" xmlns="http://www.w3.org/2000/svg">
+      <rect width="320" height="180" fill="white"/><rect width="80" height="180" fill="red"/>
+    </svg>`)).withMetadata({ orientation: 6 }).jpeg().toFile(sourcePath);
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'image' });
+    const meta = await sharp(outputPath).metadata();
+    assert.deepEqual([meta.width, meta.height, meta.format, meta.orientation], [1080, 1920, 'jpeg', undefined]);
+    const [red, green] = await pixel(outputPath, 540, 300);
+    assert.ok(red > 220 && green < 20);
+    assert.ok((await pixel(outputPath, 540, 960))[0] > 240);
+    assert.ok((await pixel(outputPath, 540, 1100))[0] < 130);
+    assert.ok((await pixel(outputPath, 540, 1450))[0] < 160);
+  });
+});
+
+test('non-PNG files and blank overlays do not produce a reviewable draft', async () => {
+  await withTempDir('story-invalid-', async dir => {
+    const sourcePath = path.join(dir, 'photo.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    await sharp({ create: { width: 100, height: 100, channels: 3, background: 'white' } }).jpeg().toFile(sourcePath);
+    const opts = { sourcePath, outputPath, mediaType: 'image' as const };
+    await assert.rejects(renderStravaStory({ ...opts, overlayPath: sourcePath }), /transparent recap/);
+    await assert.rejects(renderStravaStory({ ...opts, overlayPath: await overlay(dir, 'none') }), /Empty recap/);
+  });
+});
+
+test('video preserves audio, strips location, clips to 15s and keeps the overlay to the end', async () => {
+  await withTempDir('story-video-', async dir => {
+    const sourcePath = path.join(dir, 'video.mp4');
+    const outputPath = path.join(dir, 'story.mp4');
+    await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=10:d=16',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=16', '-metadata', 'location=+48.86+002.35/',
+      '-c:v', 'libx264', '-c:a', 'aac', sourcePath);
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir, 'black'), mediaType: 'video' });
+    const result = await probeVideo(outputPath);
+    assert.deepEqual([result.width, result.height, result.hasAudio, result.latitude], [1080, 1920, true, null]);
+    assert.equal(result.durationSeconds, 15);
+    assert.ok((await stat(outputPath)).size < 30_000_000);
+    const frame = path.join(dir, 'frame.png');
+    await ffmpeg('-ss', '14.8', '-i', outputPath, '-frames:v', '1', frame);
+    assert.ok((await pixel(frame, 540, 960))[0] < 20);
+    assert.ok((await pixel(frame, 540, 1100))[0] > 160);
+  });
+});
+
+test('silent rotated clips stay short and play upright', async () => {
+  await withTempDir('story-rotate-', async dir => {
+    const original = path.join(dir, 'original.mp4');
+    const sourcePath = path.join(dir, 'rotated.mp4');
+    const outputPath = path.join(dir, 'story.mp4');
+    await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=30:d=0.5,drawbox=x=0:y=0:w=80:h=180:color=red:t=fill',
+      '-c:v', 'libx264', original);
+    await ffmpeg('-display_rotation', '-90', '-i', original, '-c', 'copy', sourcePath);
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video' });
+    const result = await probeVideo(outputPath);
+    assert.deepEqual([result.width, result.height, result.hasAudio, result.durationSeconds], [1080, 1920, false, 0.5]);
+    const frame = path.join(dir, 'frame.png');
+    await ffmpeg('-i', outputPath, '-frames:v', '1', frame);
+    const [red, green] = await pixel(frame, 540, 300);
+    assert.ok(red > 220 && green < 20);
+  });
+});
