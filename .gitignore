@@ -21,4 +21,5 @@ logs/backfill-nohup.out
 !supabase/migrations/20261217171000_weekly_reel_music.sql
 
 !supabase/migrations/20261217190000_studio_music.sql
+!supabase/migrations/20261217223000_studio_music_cue.sql
 !supabase/tests/studio_music.sql

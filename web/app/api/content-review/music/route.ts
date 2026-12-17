@@ -21,14 +21,16 @@ const action = z.discriminatedUnion('action', [
   z.object({ action: z.literal('library'), reel: revision.optional() }).strict(),
   z.object({ action: z.literal('search'), source: z.enum(['music', 'original_sound', 'epidemic']),
     query: z.string().trim().max(200) }).strict(),
-  z.object({ action: z.literal('compare'), reel: revision, refs: z.object({
+  z.object({ action: z.literal('compare'), reel: revision, instagramOnly: z.boolean().optional(), refs: z.object({
     instagram: z.array(z.string().regex(/^[1-9]\d{0,19}$/)).max(3),
     epidemic: z.array(epidemicId).max(3),
   }).strict().optional() }).strict(),
   z.object({ action: z.literal('match'), reel: revision, source: z.enum(['instagram', 'epidemic']).optional() }).strict(),
   z.object({ action: z.literal('preview'), id: epidemicId, duration: z.number().positive().max(60) }).strict(),
   z.object({ action: z.literal('favorite'), track: ref, save: z.boolean() }).strict(),
-  z.object({ action: z.literal('select'), reel: revision, track: ref.nullable() }).strict(),
+  z.object({ action: z.literal('select'), reel: revision, track: ref.nullable(),
+    cueMs: z.int().min(0).max(600000).optional() }).strict()
+    .refine(input => input.cueMs === undefined || input.track?.provider === 'instagram'),
   z.object({ action: z.literal('refresh'), track: ref }).strict(),
 ]);
 
@@ -59,7 +61,7 @@ export async function POST(req: NextRequest) {
         if (reel) await visibleRevision(reel);
         const [saved, selection] = await Promise.all([
           db.from(favorites).select('provider,id:track_id').eq('user_id', user).order('created_at', { ascending: false }),
-          reel ? db.from(picks).select('provider,id:track_id').eq('user_id', user)
+          reel ? db.from(picks).select('provider,id:track_id,cueMs:cue_ms').eq('user_id', user)
             .eq('reel_id', reel.id).eq('attempts', reel.attempts).maybeSingle() : null,
         ]);
         if (saved.error || selection?.error) throw new Error();
@@ -79,7 +81,7 @@ export async function POST(req: NextRequest) {
         const reel = await visibleRevision(input.reel);
         const brief = await reelBrief(db, reel);
         if (input.action === 'compare') {
-          return reelResponse(await compareTracks(brief, Number(reel.duration_seconds), user, input.refs));
+          return reelResponse(await compareTracks(brief, Number(reel.duration_seconds), user, input.refs, input.instagramOnly));
         }
         const provider = input.source ?? (process.env.EPIDEMIC_SOUND_API_KEY?.trim() ? 'epidemic' : 'instagram');
         if (provider === 'epidemic') {
@@ -100,7 +102,7 @@ export async function POST(req: NextRequest) {
         const key = { user_id: user, reel_id: reel.id, attempts: reel.attempts };
         const track = input.track && await find(input.track);
         const { error } = track
-          ? await db.from(picks).upsert({ ...key, provider: track.provider, track_id: track.id })
+          ? await db.from(picks).upsert({ ...key, provider: track.provider, track_id: track.id, cue_ms: input.cueMs ?? null })
           : await db.from(picks).delete().match(key);
         if (error) return reelResponse({ error: 'Couldn’t change the selection. Check the latest draft.' }, 409);
         return reelResponse({ track });

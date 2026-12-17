@@ -19,7 +19,7 @@ function setup(t: TestContext) {
     music_submit_at: null, music_media_id: null,
   };
   const pick: Record<string, unknown> = {
-    user_id: actor, reel_id: id, attempts, provider: 'instagram', track_id: audioId,
+    user_id: actor, reel_id: id, attempts, provider: 'instagram', track_id: audioId, cue_ms: null,
   };
   const silent = 'weekly-reels/' + id + '-' + attempts + '-silent.mp4';
   const ig = {
@@ -101,6 +101,17 @@ test('posting requires explicit approval, exact audio ID, actor, account, visibl
   assert.deepEqual(containers, []);
 });
 
+test('direct posting of an edited cue is blocked before export or Instagram calls, even at zero', async t => {
+  const { pick, row, run, requests, signatures } = setup(t);
+  for (const cue of [0, 12000, undefined]) {
+    pick.cue_ms = cue;
+    assert.equal((await run()).state, 'failed');
+  }
+  assert.ok(requests.every(path => path.startsWith('/rest/v1/')));
+  assert.deepEqual(signatures, []);
+  assert.equal(row.music_claim, null);
+});
+
 test('one approved upload uses only the silent file, attaches Meta audio and records one publication', async t => {
   const { run, containers, row, submissions } = setup(t);
   const attempts = await Promise.all([run(), run()]);
@@ -126,12 +137,13 @@ test('withdrawing the draft during silent export prevents even a signed URL', as
   assert.equal(row.music_claim, null);
 });
 
-for (const stage of ['privacy', 'pick', 'account', 'processing']) {
+for (const stage of ['privacy', 'pick', 'cue', 'account', 'processing']) {
   test('abort before submission if ' + stage + ' changes after upload', async t => {
     const { run, row, ig, pick, containers, submissions } = setup(t);
     ig.onUpload = () => {
       if (stage === 'privacy') ig.visible = false;
       if (stage === 'pick') pick.track_id = '5';
+      if (stage === 'cue') pick.cue_ms = 0;
       if (stage === 'account') ig.username = 'changed';
       if (stage === 'processing') ig.status = 'ERROR';
     };

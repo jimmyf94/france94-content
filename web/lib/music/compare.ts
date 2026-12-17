@@ -92,10 +92,10 @@ async function group(search: Promise<MusicTrack[]>): Promise<Group> {
 }
 
 // Discovery and ID refresh never open an Epidemic stream or write a pick.
-export async function compareTracks(brief: Brief, seconds: number, user?: string, refs?: ComparisonRefs) {
+export async function compareTracks(brief: Brief, seconds: number, user?: string, refs?: ComparisonRefs, instagramOnly = false) {
   const [instagram, epidemic] = await Promise.all([
     group(fromInstagram(brief, seconds, refs?.instagram ?? [])),
-    group(fromEpidemic(brief, seconds, user, refs?.epidemic ?? [])),
+    instagramOnly ? { tracks: [] } as Group : group(fromEpidemic(brief, seconds, user, refs?.epidemic ?? [])),
   ]);
   return { brief, instagram, epidemic };
 }

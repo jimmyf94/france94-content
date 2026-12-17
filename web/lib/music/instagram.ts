@@ -51,7 +51,7 @@ async function read(path: string, params: Record<string, string> = {}) {
   return data;
 }
 
-function mediaUrl(value: unknown, platformLink = false) {
+export function mediaUrl(value: unknown, platformLink = false) {
   if (typeof value !== 'string' || !URL.canParse(value)) return;
   const url = new URL(value);
   if (url.protocol !== 'https:' || url.username || url.password || url.port ||

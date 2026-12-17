@@ -50,10 +50,11 @@ async function current(db: SupabaseClient, approval: Approval) {
   const [reel, pick] = await Promise.all([
     db.from('weekly_reel_reviews').select('id').eq('id', id).eq('attempts', attempts)
       .eq('status', 'ready').maybeSingle(),
-    db.from('studio_music_picks').select('track_id').eq('reel_id', id).eq('attempts', attempts)
+    db.from('studio_music_picks').select('track_id,cue_ms').eq('reel_id', id).eq('attempts', attempts)
       .eq('user_id', actor).eq('provider', 'instagram').eq('track_id', audioId).maybeSingle(),
   ]);
-  return !reel.error && !!reel.data && !pick.error && !!pick.data;
+  // Instagram's publishing API chooses placement, so even a saved zero-second cue needs the manual handoff.
+  return !reel.error && !!reel.data && !pick.error && pick.data?.cue_ms === null;
 }
 
 // Called only from the verified owner's explicit confirmation POST. No worker or GET can submit.

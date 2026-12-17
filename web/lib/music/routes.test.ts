@@ -44,7 +44,8 @@ function setup(t: TestContext) {
     });
     process.env[name] = value;
   }
-  const state = { apps: ['content'], id: actorId, status: 'ready', withdrawn: false };
+  const state = { apps: ['content'], id: actorId, status: 'ready', withdrawn: false,
+    selection: null as null | { provider: string; id: string; cueMs: number | null } };
   const db: { path: string; method: string; params: URLSearchParams; body?: object }[] = [];
   const external: { url: URL; method: string; headers: Headers; body?: BodyInit | null }[] = [];
   const track = { id: epidemic.id, title: 'Cadence' };
@@ -79,8 +80,13 @@ function setup(t: TestContext) {
       case '/rest/v1/weekly_reel_videos':
         return Response.json([{ activity: 'bike', visual_summary: 'Intervals near PRIVATE_HOME / ' + email }]);
       case '/rest/v1/studio_music_favorites':
-      case '/rest/v1/studio_music_picks':
         return Response.json([]);
+      case '/rest/v1/studio_music_picks':
+        if (method === 'POST') {
+          const pick = JSON.parse(String(init.body));
+          state.selection = { provider: pick.provider, id: pick.track_id, cueMs: pick.cue_ms };
+        } else if (method === 'DELETE') state.selection = null;
+        return Response.json(method === 'GET' && state.selection ? [state.selection] : []);
       default: return new Response(null, { status: 403 });
     }
   });
@@ -109,6 +115,10 @@ test('rejects invalid IDs, forged actors, excessive durations and unsupported fi
     { action: 'favorite', track: instagram, save: true, user_id: actorId },
     { action: 'select', track: { ...epidemic, previewUrl: 'https://other.invalid' }, reel },
     { action: 'select', track: instagram, reel: { ...reel, attempts: 0 } },
+    { action: 'select', track: epidemic, cueMs: 0, reel },
+    { action: 'select', track: null, cueMs: 1000, reel },
+    ...[-1, 1.5, 600001, '123', null].map(cueMs => ({ action: 'select', track: instagram, cueMs, reel })),
+    { action: 'compare', reel, instagramOnly: 'true' },
     { action: 'search', source: 'music', query: 'x'.repeat(201) },
     { action: 'preview', duration: 61, id: epidemic.id },
     { action: 'preview', duration: 15, id: '../stream' },
@@ -128,7 +138,7 @@ test('favorites and picks belong to the authenticated actor and specific revisio
   assert.deepEqual(saved.map(call => call.body), [
     { user_id: actorId, provider: 'instagram', track_id: instagram.id },
     ...[instagram, epidemic].map(track => ({
-      user_id: actorId, provider: track.provider, track_id: track.id, reel_id: reel.id, attempts: 2,
+      user_id: actorId, provider: track.provider, track_id: track.id, reel_id: reel.id, attempts: 2, cue_ms: null,
     })),
   ]);
   assert.deepEqual(db.filter(call => call.method === 'DELETE').map(call => Object.fromEntries(call.params)), [
@@ -148,6 +158,18 @@ test('favorites and picks belong to the authenticated actor and specific revisio
   assert.deepEqual(external.map(call => [call.method, call.url.pathname]), [
     ['GET', '/v25.0/' + instagram.id], ['GET', '/v0/tracks/metadata'],
   ]);
+});
+
+test('Instagram cues round-trip in milliseconds and a normal selection resets the cue', async t => {
+  const { db } = setup(t);
+  for (const cueMs of [0, 15311, 600000, undefined]) {
+    assert.equal((await music({ action: 'select', track: instagram, reel, cueMs })).status, 200);
+    const data = await (await music({ action: 'library', reel })).json();
+    assert.deepEqual(data.selection, { ...instagram, cueMs: cueMs ?? null });
+  }
+  const reads = db.filter(call => call.method === 'GET' && call.path.endsWith('_picks'));
+  assert.equal(reads.length, 4);
+  assert.ok(reads.every(call => call.params.get('select')?.includes('cueMs:cue_ms')));
 });
 
 test('matching restricts sources to the rendered clips and sends only a controlled brief and pseudonymous identity', async t => {
@@ -239,4 +261,13 @@ test('comparison reads only eligible clips, tolerates link-only results and neve
   assert.ok(external.every(call => call.method === 'GET' && !/stream|publish|analytics|download/.test(call.url.pathname)));
   assert.equal((await music({ action: 'compare', reel, refs: { instagram: ['../media'], epidemic: [] } })).status, 400);
   assert.equal((await music({ action: 'compare', reel }, { origin: '' })).status, 403);
+});
+
+test('Instagram-only requests skip Epidemic even if a comparison link has pinned Epidemic IDs', async t => {
+  const { external } = setup(t);
+  const res = await music({ action: 'compare', reel, instagramOnly: true,
+    refs: { instagram: [], epidemic: [epidemic.id] } });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).epidemic, { tracks: [] });
+  assert.ok(external.length > 0 && external.every(call => call.url.host === 'graph.facebook.com'));
 });

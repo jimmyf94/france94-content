@@ -56,6 +56,10 @@ test('three distinct playable matches per catalogue, tempo and trend priority, n
   assert.deepEqual(fixed.instagram.tracks.map(t=>t.id), ['33','22','11']);
   assert.deepEqual(fixed.epidemic.tracks.map(t=>t.id), ['song3','song2','song1']);
   assert.equal(calls.length, 9);
+  const instagramOnly = await compareTracks(brief, 15.53, 'reviewer', {instagram:['33','22','11'],epidemic:['song3']}, true);
+  assert.deepEqual(instagramOnly.instagram, fixed.instagram);
+  assert.deepEqual(instagramOnly.epidemic, { tracks: [] });
+  assert.equal(calls.length, 12);
   delete process.env.EPIDEMIC_SOUND_API_KEY;
   const partial = await compareTracks(brief, 15.53);
   assert.equal(partial.instagram.tracks.length, 3);

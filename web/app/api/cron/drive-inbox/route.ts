@@ -5,7 +5,7 @@ import { dispatchGithubWorkflow } from '../../../../lib/github-dispatch';
 import { getSupabaseServiceRole } from '../../../../lib/supabase-server';
 
 export const runtime = 'nodejs';
-export const maxDuration = 50;
+export const maxDuration = 120;
 
 const unauthorized = () => Response.json({ error: 'Unauthorized' }, { status: 401 });
 const failed = (error: string) => Response.json({ error }, { status: 502 });
@@ -52,6 +52,32 @@ export async function POST(request: Request) {
         { headers: { 'Cache-Control': 'private, no-store' } });
     } catch {
       return failed('Music comparison unavailable');
+    }
+  }
+
+  // Explicit private preview warm-up. Only the latest ready revision and a
+  // track already selected for it qualify. No playback URLs leave this route.
+  if (request.headers.get('x-inbox-check') === 'weekly-beat-edit') {
+    const { planBeatEdit, renderBeatEdit } = await import('../../../../lib/music/beat-edit');
+    const { MusicError } = await import('../../../../lib/music/types');
+    try {
+      const input = await request.json();
+      const current = await db.from('weekly_reel_reviews').select('id,attempts,week_start,duration_seconds,photo_count,status')
+        .eq('status', 'ready').order('week_start', { ascending: false }).limit(1).maybeSingle();
+      const reel = current.data;
+      if (!reel || reel.week_start !== input.week || reel.attempts !== input.attempts ||
+          typeof input.audioId !== 'string' || !/^[1-9]\d{0,19}$/.test(input.audioId)) return failed('Check the latest review');
+      const pick = await db.from('studio_music_picks').select('cue_ms').match({
+        reel_id: reel.id, attempts: reel.attempts, provider: 'instagram', track_id: input.audioId,
+      }).limit(1).maybeSingle();
+      if (!pick.data) return failed('Select this track first');
+      const plan = await planBeatEdit(reel, input.audioId, pick.data.cue_ms ?? undefined);
+      await renderBeatEdit(db, reel, plan);
+      const { title, artist, cueMs, bpm, confidence, duration, moved, cuts, trackSeconds } = plan.result;
+      return Response.json({ week: reel.week_start, title, artist, cueMs, bpm, confidence, duration, moved, cuts, trackSeconds },
+        { headers: { 'Cache-Control': 'private, no-store' } });
+    } catch (e) {
+      return failed(e instanceof MusicError ? e.message : 'Preview preparation failed');
     }
   }
 

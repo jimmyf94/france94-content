@@ -6,6 +6,7 @@ import type { MusicTrack } from '@/lib/music/types';
 import type { WeeklyReel } from '@/lib/weekly-reels';
 import { errorText, keyFor, reference, request, type TrackRef } from './client';
 import { ReelSoundtrack } from './ReelSoundtrack';
+import { BeatEditor, cueTime } from './BeatEditor';
 import { useAudition } from './useAudition';
 
 type Props = {
@@ -15,13 +16,13 @@ type Props = {
   onBusy?: (busy: boolean) => void;
 };
 type Tab = 'compare' | 'music' | 'original_sound' | 'epidemic' | 'match' | 'favorites';
-type Library = { favorites: TrackRef[]; selection: TrackRef | null; owner: boolean; epidemic: boolean };
+type Library = { favorites: TrackRef[]; selection: (TrackRef & {cueMs?: number | null}) | null; owner: boolean; epidemic: boolean };
 type Brief = { query: string; label: string; genre: string };
 type Search = { tracks: MusicTrack[]; provider?: string; brief?: Brief };
 type Comparison = { brief: Brief } & Record<MusicTrack['provider'], { tracks: MusicTrack[]; error?: string }>;
 const muted = 'text-xs text-[var(--muted)]';
 const tabs = [
-  ['compare', 'Compare'], ['music', 'Trending'], ['original_sound', 'Original sounds'],
+  ['compare', 'For this Reel'], ['music', 'Trending'], ['original_sound', 'Original sounds'],
   ['match', 'Match Reel'], ['epidemic', 'Epidemic'], ['favorites', 'Favorites'],
 ] as const;
 const refresh = (track: TrackRef, signal: AbortSignal) =>
@@ -35,13 +36,14 @@ function byline(t: MusicTrack) {
 export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
   const [library, setLibrary] = useState<Library>();
   const [selection, setSelection] = useState<MusicTrack | null>(null);
+  const [editor, setEditor] = useState<'edit' | 'trial'>();
+  const cueMs = library?.selection?.cueMs;
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [tab, setTab] = useState<Tab>(reel ? 'compare' : 'music');
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
-  const [matchProvider, setMatchProvider] = useState<MusicTrack['provider']>();
   const [page, setPage] = useState(0);
   const [reload, setReload] = useState(0);
   const [limit, setLimit] = useState(reel ? 3 : 10);
@@ -55,8 +57,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
   const attempts = reel?.attempts;
   const comparing = tab === 'compare';
   const isMatch = tab === 'match';
-  const matchInstagram = (matchProvider ?? results?.provider ?? (library?.epidemic ? 'epidemic' : 'instagram')) === 'instagram';
-  const epidemic = tab === 'epidemic' || (isMatch && !matchInstagram);
+  const epidemic = tab === 'epidemic';
   const instagram = tab === 'music' || tab === 'original_sound';
   const canEdit = !busy && !saving && !!library;
 
@@ -72,6 +73,13 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
           const selected = await refresh(data.selection, signal).catch(() => null);
           if (signal.aborted) return;
           setSelection(selected);
+          const search = new URLSearchParams(window.location.search);
+          if (selected?.provider === 'instagram' && selected.previewUrl && search.get('sync') === '1' &&
+              search.get('v') === String(attempts)) {
+            stop();
+            video?.current?.pause();
+            setEditor('trial');
+          }
           if (!selected) setNotice('The saved track is unavailable. You can pick another.');
         }
         setLibrary(data);
@@ -81,7 +89,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     }
     void init();
     return () => controller.abort();
-  }, [id, attempts]);
+  }, [id, attempts, stop, video]);
 
   const savedReady = tab !== 'favorites' || !!library;
   useEffect(() => {
@@ -107,12 +115,12 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
       try {
         if (tab === 'compare') {
           const data = await request<Comparison>({
-            action: 'compare', reel: { id, attempts }, refs: comparisonRefs(window.location.search, attempts!),
+            action: 'compare', instagramOnly: true, reel: { id, attempts }, refs: comparisonRefs(window.location.search, attempts!),
           }, undefined, signal);
           if (!signal.aborted) setComparison(data);
           return;
         }
-        const body = tab === 'match' ? { action: 'match', reel: {id, attempts}, source: matchProvider } : { action: 'search', source: tab, query };
+        const body = tab === 'match' ? { action: 'match', reel: {id, attempts}, source: 'instagram' } : { action: 'search', source: tab, query };
         const data = await request<Search>(body, undefined, signal);
         if (!signal.aborted) setResults(data);
       } catch (e) {
@@ -121,7 +129,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     }
     void load();
     return () => controller.abort();
-  }, [id, attempts, tab, page, query, reload, stop, savedReady, matchProvider]);
+  }, [id, attempts, tab, page, query, reload, stop, savedReady]);
 
   function switchTab(next: Tab, term = '') {
     setTab(next);
@@ -151,6 +159,8 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
 
   async function select(track: MusicTrack | null) {
     if (!library || !canEdit || !id) return;
+    stop();
+    video?.current?.pause();
     setSaving(true);
     setNotice('');
     try {
@@ -158,6 +168,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
       const updated = await request<{track: MusicTrack | null}>({ action: 'select', track: pick, reel: {id, attempts} });
       setSelection(updated.track);
       setLibrary({ ...library, selection: pick });
+      if (updated.track?.provider === 'instagram' && updated.track.previewUrl) setEditor('edit');
     } catch (e) { setNotice(errorText(e)); }
     finally { setSaving(false); }
   }
@@ -208,24 +219,15 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     );
   }
 
-  function group(provider: MusicTrack['provider'], data: Comparison) {
-    const { tracks, error } = data[provider];
-    const meta = provider === 'instagram';
-    const name = meta ? 'Instagram' : 'Epidemic Sound';
-    const choices = tracks.filter(t => !meta || t.previewUrl).slice(0, 3);
+  function suggestions({ instagram: { tracks, error } }: Comparison) {
+    const choices = tracks.filter(t => t.previewUrl).slice(0, 3);
     return (
-      <section key={provider} aria-label={name} className="space-y-1">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-2">
-          <h3 className="text-sm font-semibold">{name}</h3>
-          <span className={muted}>{meta ? 'Style + trends' : 'Scene match'}</span>
-        </div>
+      <section aria-label="Instagram" className="space-y-1">
+        <h3 className="text-sm font-semibold">Instagram · Style + trends</h3>
         {error && <p className={muted} role="status">{error}</p>}
         {!error && choices.length < 3 && (
-          <p className={muted}>{meta
-            ? 'Only tracks with a Studio preview appear here. Instagram limits playback for some titles.'
-            : 'Fewer than three tracks matched this edit.'}</p>
+          <p className={muted}>Only tracks with a Studio preview appear here. Instagram limits playback for some titles.</p>
         )}
-        {!meta && choices.length > 0 && <p className={muted}>New previews use 100 credits each on Free.</p>}
         <div className="divide-y divide-[var(--border)]">{choices.map(t => row(t))}</div>
       </section>
     );
@@ -243,11 +245,25 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
             <p className={muted}>Saved for week {reel.week_number} · {selection.provider === 'instagram' ? 'Instagram' : 'Epidemic Sound'}</p>
             {row(selection, true)}
           </> : <p className={muted + ' mb-2'}>Play a track over the muted Reel. Select saves your choice for this edit.</p>}
-          {controls}
+          {selection?.provider === 'instagram' && selection.previewUrl && (
+            <button type="button" className="cockpit-btn-primary mb-2 min-h-11 w-full" disabled={!canEdit}
+              onClick={() => { stop(); video?.current?.pause(); setEditor('edit'); }}>
+              {cueMs != null ? 'Preview saved edit · ' + cueTime(cueMs) : 'Choose passage & sync cuts'}
+            </button>
+          )}
+          {cueMs != null ? <p className={muted}>Open the saved edit to download your synced video and finish in Instagram.</p>
+            : selection?.provider === 'instagram' && selection.previewUrl ?
+              <details className="text-xs text-[var(--muted)]">
+                <summary className="cursor-pointer py-2">Original cuts · Let Instagram choose the excerpt</summary>
+                {controls}
+              </details> : controls}
         </div>
       )}
+      {editor && reel && selection?.provider === 'instagram' && library &&
+        <BeatEditor reel={reel} track={selection} trial={editor === 'trial'} savedCue={cueMs}
+          onClose={() => setEditor(undefined)} onSave={cue => setLibrary({ ...library, selection: { ...reference(selection), cueMs: cue } })} />}
       <div className="flex flex-wrap gap-1.5" aria-label="Catalogues">
-        {tabs.map(([value, name]) => (reel || (value !== 'match' && value !== 'compare')) && (
+        {tabs.map(([value, name]) => (reel ? value !== 'epidemic' : (value !== 'match' && value !== 'compare')) && (
           <button key={value} type="button" disabled={busy || (value === 'favorites' && !library)}
             aria-pressed={tab === value} onClick={() => switchTab(value)}
             className={'min-h-9 rounded-lg px-2.5 text-xs font-medium ' + (tab === value
@@ -265,18 +281,10 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
           <button disabled={busy} className="cockpit-btn-secondary">Search</button>
         </form>
       )}
-      {isMatch && <div className="flex items-center gap-3 text-xs">
-        {(['instagram', 'epidemic'] as const).map(provider => <button key={provider}
-          type="button" className="min-h-8 border-b-2 border-transparent aria-pressed:border-[var(--accent)]"
-          aria-pressed={matchInstagram === (provider === 'instagram')} disabled={busy}
-          onClick={() => setMatchProvider(provider)}>
-          {provider === 'instagram' ? 'Instagram · style + trends' : 'Epidemic · scene search'}
-        </button>)}
-      </div>}
       {results?.brief && <div>
         <p className="text-sm font-medium">{results.brief.label}</p>
-        <p className={muted}>{matchInstagram ? 'Instagram search · ' + results.brief.genre : results.brief.query}</p>
-        <button className="mt-1 text-xs text-[var(--accent)]" disabled={busy} onClick={() => switchTab(matchInstagram ? 'music' : 'epidemic', matchInstagram ? results.brief!.genre : results.brief!.query)}>Edit search →</button>
+        <p className={muted}>{'Instagram search · ' + results.brief.genre}</p>
+        <button className="mt-1 text-xs text-[var(--accent)]" disabled={busy} onClick={() => switchTab('music', results.brief!.genre)}>Edit search →</button>
       </div>}
       {instagram && <p className={muted}>{query ? 'Instagram results' : 'Trending on Instagram'} · {tab === 'music' ? 'Music' : 'Original audio'} available to Studio</p>}
       {!comparing && (epidemic || (tab === 'favorites' && results?.tracks.some(t => t.provider === 'epidemic')) || selection?.provider === 'epidemic') &&
@@ -296,12 +304,11 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
         <>
           <div>
             <p className="text-sm font-medium text-[var(--accent)]">{comparison.brief.label}</p>
-            <p className={muted + ' leading-relaxed'}>Tap a title to restart the muted Reel with that track. Select saves your choice.</p>
+            <p className={muted + ' leading-relaxed'}>Play a track over the original cuts. Select saves it and opens the beat editor.</p>
           </div>
-          {group('instagram', comparison)}
-          {group('epidemic', comparison)}
-          {(comparison.instagram.error || comparison.epidemic.error) && (
-            <button type="button" className="cockpit-btn-secondary" disabled={busy} onClick={() => setReload(n => n + 1)}>Retry comparison</button>
+          {suggestions(comparison)}
+          {comparison.instagram.error && (
+            <button type="button" className="cockpit-btn-secondary" disabled={busy} onClick={() => setReload(n => n + 1)}>Retry suggestions</button>
           )}
         </>
       ) : !results ? <p role="status" className={muted}>Finding tracks…</p> : (

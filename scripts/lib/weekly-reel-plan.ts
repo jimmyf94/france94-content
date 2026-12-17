@@ -43,7 +43,10 @@ function sections(duration: number) {
   // animation and give the final tally at least six beats of continuous motion.
   const body = Math.max(32, Math.ceil(duration / (4 * beat)) * 4);
   const intro = Math.max(4, body - Math.ceil(duration / beat / 4) * 4 + 4);
-  const total = body + 4;
+  return { beats: sectionBeats(body), total: body + 4, intro };
+}
+
+function sectionBeats(body: number) {
   const beats = [1, 1, 2];
   const pattern = [4, 2, 2, 3, 1, 4, 2, 2, 4, 2];
   let remaining = body - 6;
@@ -53,7 +56,18 @@ function sections(duration: number) {
     remaining -= n;
   }
   beats.push(6);
-  return { beats, total, intro };
+  return beats;
+}
+
+// A finished Classic render stores its exact frame count (via its duration).
+// Recover the section boundaries, including for a short week where the worker
+// may have split individual sections across several short pieces of footage.
+export function weeklyCuts(totalFrames: number): number[] {
+  const total = Math.round(totalFrames / (beat * 30));
+  if (!Number.isInteger(totalFrames) || total % 4 !== 0 || frame(total) !== totalFrames ||
+      total < sections(1).total || total > sections(45).total) throw new Error('Invalid Classic frame count');
+  let cursor = 0;
+  return sectionBeats(total - 4).slice(0, -1).map(count => frame(cursor += count));
 }
 
 export function videoPlan(videos: WeeklyVideo[], clips: WeeklyClip[], duration: number) {

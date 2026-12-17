@@ -9,15 +9,15 @@ const webDir = path.dirname(fileURLToPath(import.meta.url));
 loadEnvConfig(path.join(webDir, '..'));
 
 const repoRoot = path.join(webDir, '..');
+const ffmpeg = ['../node_modules/ffmpeg-static/ffmpeg', './node_modules/ffmpeg-static/ffmpeg'];
 
 const nextConfig: NextConfig = {
   // Allow file tracing to reach repo-root `scripts/prompts/` (outside `web/`).
   outputFileTracingRoot: repoRoot,
   outputFileTracingIncludes: {
-    '/api/content-review/weekly-reels/*/soundtrack': [
-      '../node_modules/ffmpeg-static/ffmpeg',
-      './node_modules/ffmpeg-static/ffmpeg',
-    ],
+    '/api/content-review/weekly-reels/*/soundtrack': ffmpeg,
+    '/api/content-review/weekly-reels/*/beat-edit': ffmpeg,
+    '/api/cron/drive-inbox': ffmpeg,
     'app/api/content-review/**': [
       '../scripts/prompts/**/*.txt',
       '../prompts/**/*.md',
