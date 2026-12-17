@@ -63,6 +63,7 @@ async function claim(db: SupabaseClient, row: StoryMatch) {
   const query = row.id ?
     db.from(drafts).update({ ...lease, status: row.status, export_revision: row.export_revision })
       .eq('id', row.id).eq('attempts', row.attempts!).in('status', ['rendering', 'ready'])
+      .is('ig_publish_token', null).is('ig_published_at', null)
       .lte('next_attempt_at', new Date().toISOString()) :
     db.from(drafts).insert({
       activity_id: row.activity_id, asset_id: row.asset_id, export_revision: row.export_revision, ...lease,
@@ -112,7 +113,7 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
       const sent = await sendPushover({
         title: 'France94 · Story ready to review', storyId: id,
         message: row.discipline + distance + ' · ' + row.activity_date + '\n' +
-          (row.media_type === 'video' ? 'Video' : 'Photo') + ' with Strava overlay. Add @france94tri and france94.fr in Instagram.',
+          (row.media_type === 'video' ? 'Video' : 'Photo') + ' with Strava overlay. Review in Studio to publish directly or add @france94tri and france94.fr in Instagram.',
       });
       if (sent !== 'sent') throw new Error('Delivery failed');
       step = 'receipt';

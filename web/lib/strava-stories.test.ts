@@ -4,6 +4,7 @@ import { NextRequest } from 'next/server';
 
 import { GET as list } from '../app/api/content-review/stories/route';
 import { GET as detail, PATCH } from '../app/api/content-review/stories/[id]/route';
+import { GET as preflight, POST as publish } from '../app/api/content-review/stories/[id]/publish/route';
 import { GET as media } from '../app/api/content-review/stories/[id]/media/route';
 
 const id = '1cbd2e48-ff4c-44eb-9995-55d15462492d';
@@ -36,6 +37,8 @@ function setup(t: TestContext, available = true) {
       assert.equal(init.method, 'PATCH');
       assert.equal(searchParams.get('id'), 'eq.' + id);
       assert.equal(searchParams.get('status'), 'eq.' + status);
+      assert.equal(searchParams.get('ig_publish_token'), 'is.null');
+      assert.equal(searchParams.get('ig_published_at'), 'is.null');
       assert.deepEqual(Object.keys(body).sort(), ['reviewed_at', 'status']);
       status = body.status;
       return Response.json([{ id }]);
@@ -50,7 +53,7 @@ function setup(t: TestContext, available = true) {
 test('signed-out requests cannot list, read, download or change Stories', async t => {
   const calls = setup(t);
   const req = new NextRequest(url);
-  for (const response of await Promise.all([list(req), detail(req, ctx), media(req, ctx), PATCH(req, ctx)])) {
+  for (const response of await Promise.all([list(req), detail(req, ctx), media(req, ctx), PATCH(req, ctx), preflight(req, ctx), publish(req, ctx)])) {
     assert.equal(response.status, 401);
   }
   assert.deepEqual(calls, []);
@@ -85,4 +88,41 @@ test('reviewing, downloading, dismissing, reopening and marking as posted never 
   }
   assert.equal(calls.filter(path => path.endsWith('_drafts')).length, 3);
   assert.ok(calls.every(path => /strava[_-]stor/.test(path)));
+});
+
+const confirmed = { confirm: true, username: 'test.runner', attempts: 2, export_revision: id };
+const origin = new URL(url).origin;
+function posting(body: unknown, from = origin, cookie = 'sb-test-auth-token=fixture') {
+  return new NextRequest(url + '/publish', {
+    method: 'POST', headers: { cookie, origin: from, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+test('direct publishing rejects cross-site requests, incomplete approval and injected destinations', async t => {
+  const calls = setup(t);
+  assert.equal((await publish(posting(confirmed, 'https://other.invalid'), ctx)).status, 403);
+  for (const body of [{}, { ...confirmed, confirm: false }, { ...confirmed, attempts: 0 },
+    { ...confirmed, media_url: 'https://other.invalid' }, { ...confirmed, actor: id }]) {
+    assert.equal((await publish(posting(body), ctx)).status, 400);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('a session cookie alone or a content reviewer cannot authorize a live post', async t => {
+  Object.assign(process.env, {
+    NEXT_PUBLIC_SUPABASE_URL: 'https://db.invalid', NEXT_PUBLIC_SUPABASE_ANON_KEY: 'test',
+    ALLOWED_EMAILS: 'test@example.invalid',
+  });
+  const session = { access_token: 'fixture', refresh_token: 'fixture', expires_at: Math.floor(Date.now() / 1000) + 3600 };
+  const cookie = 'sb-db-auth-token=base64-' + Buffer.from(JSON.stringify(session)).toString('base64url');
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    assert.equal(input, 'https://db.invalid/auth/v1/user');
+    calls++;
+    return Response.json({ id, email: 'test@example.invalid', app_metadata: { apps: ['content'] } });
+  });
+  assert.equal((await publish(posting(confirmed), ctx)).status, 401);
+  assert.equal((await publish(posting(confirmed, origin, cookie), ctx)).status, 403);
+  assert.equal(calls, 1);
 });

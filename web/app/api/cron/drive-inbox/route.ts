@@ -26,6 +26,18 @@ export async function POST(request: Request) {
   if (error) return failed('Ticket verification failed');
   if (!poll) return unauthorized();
 
+  // Optional deployment check, requested explicitly with a fresh one-use ticket.
+  // Normal inbox polls skip this branch. No draft, media, or job is touched.
+  if (request.headers.get('x-inbox-check') === 'story-account') {
+    const { getStoryAccount, StoryGraphError } = await import('../../../../../scripts/lib/publishing/instagram-story');
+    try {
+      const { username } = await getStoryAccount();
+      return Response.json({ username }, { headers: { 'Cache-Control': 'private, no-store' } });
+    } catch (e) {
+      return failed(e instanceof StoryGraphError ? e.message : 'Account check failed');
+    }
+  }
+
   const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at') => db.from('drive_inbox_poll')
     .update({ [key]: new Date(now).toISOString() }).eq('request_id', poll.request_id);
   const dispatch = (inputs: Record<string, string>) =>

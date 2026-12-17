@@ -11,8 +11,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   if (!isStoryId(id)) return storyResponse({ error: 'Invalid Story' }, 400);
 
   const db = getSupabaseServiceRole();
-  const { data, error } = await db.from('strava_story_matches')
-    .select('id,activity_date,media_type').eq('id', id).in('status', ['ready', 'shared', 'dismissed']).maybeSingle();
+  const version = req.nextUrl.searchParams.get('v');
+  if (version !== null && !/^\d{1,9}$/.test(version)) return storyResponse({ error: 'Invalid preview' }, 400);
+  const query = db.from('strava_story_matches')
+    .select('id,activity_date,media_type').eq('id', id).in('status', ['ready', 'shared', 'dismissed']);
+  if (version !== null) query.eq('attempts', Number(version));
+  const { data, error } = await query.maybeSingle();
   if (error) return storyResponse({ error: 'Could not load Story' }, 503);
   if (!data) return storyResponse({ error: 'Story unavailable' }, 404);
 

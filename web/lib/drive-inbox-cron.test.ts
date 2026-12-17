@@ -22,6 +22,11 @@ function setup(t: TestContext, options: {
   let claimed = false;
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
     const { pathname, searchParams } = new URL(input);
+    if (pathname.startsWith('/v25.0/12345')) {
+      assert.equal(init.method, 'GET');
+      calls.push(pathname);
+      return Response.json(pathname.endsWith('limit') ? { data: [{ quota_usage: 0 }] } : { id: '12345', username: 'test.runner' });
+    }
     if (pathname === '/rest/v1/drive_inbox_poll') {
       assert.equal(init.method, 'PATCH');
       const body = JSON.parse(String(init.body));
@@ -71,8 +76,8 @@ function setup(t: TestContext, options: {
     calls.push([inputs.stage, inputs.trigger].filter(Boolean).join('/'));
     return new Response(null, { status: options.githubError ? 403 : 204 });
   });
-  const post = (value: string = ticket) => POST(new Request('https://studio.invalid/api/cron/drive-inbox', {
-    method: 'POST', headers: { 'x-inbox-ticket': value },
+  const post = (value: string = ticket, check = '') => POST(new Request('https://studio.invalid/api/cron/drive-inbox', {
+    method: 'POST', headers: { 'x-inbox-ticket': value, 'x-inbox-check': check },
   }));
   return { calls, post };
 }
@@ -136,3 +141,15 @@ for (const alerted of [false, true]) {
     assert.deepEqual(calls, ['settings', 'drive', ...(alerted ? [] : ['check_failed', 'alerted_at'])]);
   });
 }
+
+test('only an explicit ticketed account check reads Instagram and it cannot publish or dispatch', async t => {
+  const { calls, post } = setup(t, { stories: true });
+  Object.assign(process.env, {
+    INSTAGRAM_GRAPH_ACCESS_TOKEN: 'test', INSTAGRAM_BUSINESS_ACCOUNT_ID: '12345', INSTAGRAM_GRAPH_API_VERSION: 'v25.0',
+  });
+  assert.equal((await post(randomUUID(), 'story-account')).status, 401);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await (await post(undefined, 'story-account')).json(), { username: 'test.runner' });
+  assert.equal((await post(undefined, 'story-account')).status, 401);
+  assert.deepEqual(calls, ['/v25.0/12345', '/v25.0/12345/content_publishing_limit']);
+});

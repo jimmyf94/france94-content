@@ -31,7 +31,8 @@ async function review(req: NextRequest, { params }: Context, edit: boolean) {
   // This is a personal checklist. No job, schedule, public URL or Instagram API call.
   const result = await db.from('strava_story_drafts')
     .update({ status, reviewed_at: new Date().toISOString() })
-    .eq('id', id).eq('status', data.status).select('id').maybeSingle();
+    .eq('id', id).eq('status', data.status)
+    .is('ig_publish_token', null).is('ig_published_at', null).select('id').maybeSingle();
   if (result.error) return storyResponse({ error: 'Could not update Story' }, 503);
   if (!result.data) return storyResponse({ error: 'Draft changed. Refresh first.' }, 409);
   return storyResponse({ item: { ...data, status } });

@@ -31,6 +31,7 @@ create table public.content_assets (
 grant select on all tables in schema public to service_role;
 \ir ../migrations/20261217090000_strava_story_drafts.sql
 \ir ../migrations/20261217093200_strava_story_orange.sql
+\ir ../migrations/20261217095000_strava_story_publish.sql
 
 -- Substitute only the private folder fingerprint inside this transaction.
 do $$ begin
@@ -96,6 +97,25 @@ do $$ begin
   exception when unique_violation then null;
   end;
 end $$;
+savepoint before_publish;
+do $$ declare attempt uuid := gen_random_uuid(); begin
+  update strava_story_drafts set ig_publish_token=attempt,ig_started_at=now()
+    where status='ready' and ig_publish_token is null and ig_published_at is null;
+  assert found, 'owner can claim the current draft';
+  update strava_story_drafts set ig_publish_token=gen_random_uuid()
+    where status='ready' and ig_publish_token is null and ig_published_at is null;
+  assert not found, 'another tab cannot claim the same draft';
+  update strava_story_drafts set ig_submit_at=now(),ig_container_id='123' where ig_publish_token=attempt;
+  update strava_story_drafts set ig_publish_token=null where ig_publish_token=attempt and ig_submit_at is null;
+  assert not found, 'a timeout cannot release a submitted Story';
+  update strava_story_drafts set ig_published_at=now(),status='shared' where ig_publish_token=attempt;
+  begin
+    update strava_story_drafts set status='ready';
+    raise exception 'a published draft reopened';
+  exception when check_violation then null;
+  end;
+end $$;
+rollback to before_publish;
 reset role;
 
 do $$ begin

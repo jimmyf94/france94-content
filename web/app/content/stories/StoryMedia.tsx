@@ -1,6 +1,8 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 
 import type { StoryDraft } from '@/lib/strava-stories';
+
+import { StoryActions } from './StoryActions';
 
 function Sticker({ name, value }: { name: string; value: string }) {
   const [feedback, setFeedback] = useState('');
@@ -34,13 +36,13 @@ function Sticker({ name, value }: { name: string; value: string }) {
 
 type Media = { url: string; file?: File };
 
-export function StoryMedia({ item, mediaUrl, children }: {
+export function StoryMedia({ item, mediaUrl, onUpdate }: {
   item: StoryDraft;
   mediaUrl: string;
-  children: ReactNode;
+  onUpdate: (item: StoryDraft) => void;
 }) {
   const [media, setMedia] = useState<Media | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
+  const [preview, setPreview] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [shareError, setShareError] = useState(false);
   const video = item.media_type === 'video';
   const filename = `France94-${item.activity_date}-${item.id}.${video ? 'mp4' : 'jpg'}`;
@@ -90,27 +92,37 @@ export function StoryMedia({ item, mediaUrl, children }: {
   return (
     <div className="grid items-center gap-4 md:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)] md:gap-8">
       <div className="mx-auto grid aspect-[9/16] w-[min(100%,26dvh)] place-items-center overflow-hidden rounded-xl border border-[var(--border)] bg-black md:w-[min(100%,37dvh)]">
-        {previewFailed ? (
-          <p role="alert" className="p-3 text-center text-sm">Preview unavailable. Download to review.</p>
+        {preview === 'failed' ? (
+          <p role="alert" className="p-3 text-center text-sm">Preview unavailable. Refresh to try again.</p>
         ) : !media ? (
           <p role="status" className="animate-pulse text-sm text-[var(--muted)]">Preparing Story…</p>
         ) : video ? (
-          <video src={media.url} className="h-full w-full object-contain" controls playsInline preload="metadata" onError={() => setPreviewFailed(true)} />
+          <video
+            src={media.url} className="h-full w-full object-contain" controls playsInline preload="auto"
+            onLoadedData={() => setPreview('ready')} onError={() => setPreview('failed')}
+          />
         ) : (
-          <img src={media.url} alt={`${item.discipline} Story with Strava overlay`} className="h-full w-full object-contain" onError={() => setPreviewFailed(true)} />
+          <img
+            src={media.url} alt={`${item.discipline} Story with Strava overlay`} className="h-full w-full object-contain"
+            onLoad={() => setPreview('ready')} onError={() => setPreview('failed')}
+          />
         )}
       </div>
       <div className="min-w-0">
         {item.source_title && <p className="mb-3 line-clamp-2 break-words text-sm text-[var(--muted)]">{item.source_title}</p>}
-        {item.status === 'ready' && (
-          <>
-            <div className="flex gap-2">
+        <StoryActions item={item} previewReady={preview === 'ready'} onUpdate={onUpdate}>
+          <section>
+            <h2 className="font-semibold">Post with stickers</h2>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">
+              Open this file in Instagram Stories on your personal account. Add both stickers before posting.
+            </p>
+            <div className="my-3 flex gap-2">
               {!media && <button className="cockpit-btn-primary min-h-11 flex-1" disabled>Preparing…</button>}
               {media?.file && (
                 <button className="cockpit-btn-primary flex-1 min-h-11" onClick={() => void share()}>Share file…</button>
               )}
               <a
-                href={media?.file ? media.url : `${mediaUrl}?download=1`}
+                href={media?.file ? media.url : `${mediaUrl}&download=1`}
                 download={filename}
                 className={`${!media || media.file ? 'cockpit-btn-secondary' : 'cockpit-btn-primary flex-1'} inline-flex min-h-11 items-center justify-center`}
               >
@@ -118,18 +130,10 @@ export function StoryMedia({ item, mediaUrl, children }: {
               </a>
             </div>
             {shareError && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">Sharing failed. Download the file instead.</p>}
-            <section className="mt-5">
-              <h2 className="font-semibold">Finish in Instagram</h2>
-              <p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">
-                Choose Stories on your personal account. If Instagram is missing from Share, save to Photos first.
-                Add both stickers in Instagram before posting.
-              </p>
-              <Sticker name="Mention" value="@france94tri" />
-              <Sticker name="Link" value="https://france94.fr" />
-            </section>
-          </>
-        )}
-        {children}
+            <Sticker name="Mention" value="@france94tri" />
+            <Sticker name="Link" value="https://france94.fr" />
+          </section>
+        </StoryActions>
       </div>
     </div>
   );

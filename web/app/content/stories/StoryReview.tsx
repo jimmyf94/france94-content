@@ -50,7 +50,9 @@ function Queue({ items }: { items: StoryDraft[] }) {
               <div className="min-w-0">
                 <h2 className="mb-1 font-semibold group-hover:text-[var(--accent)]">{title(item)}</h2>
                 <Details item={item} />
-                {item.source_title && <p className="mt-1 truncate text-sm">{item.source_title}</p>}
+                {item.refresh_requested ? (
+                  <p className="mt-1 text-sm text-[var(--accent)]">Updating preview…</p>
+                ) : item.source_title && <p className="mt-1 truncate text-sm">{item.source_title}</p>}
               </div>
               <span className="text-xl text-[var(--accent)]" aria-hidden>→</span>
             </Link>
@@ -63,30 +65,7 @@ function Queue({ items }: { items: StoryDraft[] }) {
 
 function Review({ draft }: { draft: StoryDraft }) {
   const [item, setItem] = useState(draft);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
-  const ready = item.status === 'ready';
-
-  async function save(status: StoryDraft['status']) {
-    if (busy) return;
-    if (status === 'shared' && !window.confirm('Already posted this Story on Instagram? This only updates Studio.')) return;
-    setBusy(true);
-    setError(false);
-    try {
-      const res = await fetch(`${endpoint}/${item.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      });
-      if (!res.ok) throw new Error();
-      const { item: updated } = await res.json();
-      setItem(updated);
-    } catch {
-      setError(true);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const mediaUrl = `${endpoint}/${item.id}/media?v=${item.attempts}`;
 
   return (
     <>
@@ -94,26 +73,19 @@ function Review({ draft }: { draft: StoryDraft }) {
         <h1 className="text-xl font-semibold">{title(item)}</h1>
         <Details item={item} />
       </div>
-      <StoryMedia item={item} mediaUrl={`${endpoint}/${item.id}/media`}>
-        <footer className="mt-4 border-t border-[var(--border)] pt-3">
-          {ready ? (
-            <div className="flex items-center justify-between gap-2">
-              <button disabled={busy} className="min-h-11 text-sm text-[var(--muted)] hover:text-white" onClick={() => void save('dismissed')}>
-                Dismiss
-              </button>
-              <button disabled={busy} className="cockpit-btn-secondary min-h-11" onClick={() => void save('shared')}>
-                Mark as posted
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2">
-              <p role="status" className="text-sm">{item.status === 'shared' ? 'Marked as posted' : 'Dismissed'}</p>
-              <button disabled={busy} className="cockpit-btn-secondary min-h-11" onClick={() => void save('ready')}>Reopen</button>
-            </div>
-          )}
-          {error && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">Couldn’t update this draft. Refresh and try again.</p>}
-        </footer>
-      </StoryMedia>
+      {item.refresh_requested ? (
+        <div className="space-y-3">
+          <p role="status">Studio is updating this Story. Review the new preview before posting.</p>
+          <button className="cockpit-btn-secondary min-h-11" onClick={() => window.location.reload()}>Refresh</button>
+        </div>
+      ) : (
+        <StoryMedia
+          key={`${item.export_revision}-${item.attempts}`}
+          item={item}
+          mediaUrl={mediaUrl}
+          onUpdate={setItem}
+        />
+      )}
     </>
   );
 }
