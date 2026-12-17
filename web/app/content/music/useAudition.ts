@@ -29,16 +29,22 @@ export function useAudition(video?: RefObject<HTMLVideoElement | null>, seconds 
       return;
     }
     stop();
+    const film = video?.current;
+    if (video && !film) {
+      setError('Wait for the Reel to load, then tap Play.');
+      return;
+    }
     setPlayer({ key, phase: 'preparing' });
     const audio = new Audio();
-    const film = video?.current;
+    audio.preload = 'auto';
     const wasMuted = film?.muted ?? false;
     const controller = new AbortController();
     const { signal } = controller;
     let destroy: (() => void) | undefined;
     let startTime = 0;
     let started = false;
-    let timeout = window.setTimeout(() => fail('Preview took too long to load. Try again.'), 24000);
+    const startTimer = () => window.setTimeout(() => fail('Preview took too long to load. Try again.'), 24000);
+    let timeout = startTimer();
 
     function fail(message: string) {
       if (!signal.aborted) {
@@ -61,6 +67,8 @@ export function useAudition(video?: RefObject<HTMLVideoElement | null>, seconds 
     async function start() {
       if (signal.aborted) return;
       window.clearTimeout(timeout);
+      timeout = startTimer();
+      setPlayer({ key, phase: 'preparing' });
       try {
         if (film) {
           film.currentTime = 0;
@@ -69,11 +77,15 @@ export function useAudition(video?: RefObject<HTMLVideoElement | null>, seconds 
         audio.currentTime = startTime;
         await Promise.all([audio.play(), film?.play()]);
         if (signal.aborted) return;
+        window.clearTimeout(timeout);
         started = true;
         setPlayer({ key, phase: 'playing' });
       } catch (e) {
         if (signal.aborted) return;
-        if (e instanceof DOMException && e.name === 'NotAllowedError') {
+        if (e instanceof Error && e.name === 'NotAllowedError') {
+          // Safari may require a new tap once metadata has arrived. Reuse
+          // the loaded player, so this never makes a second stream request.
+          window.clearTimeout(timeout);
           audio.pause();
           film?.pause();
           setPlayer({ key, phase: 'play' });
@@ -97,11 +109,15 @@ export function useAudition(video?: RefObject<HTMLVideoElement | null>, seconds 
         audio.currentTime = startTime + film.currentTime;
       }
     }, { signal });
-    const failed = () => fail('This preview is unavailable. Try opening the track or refreshing the list.');
+    const failed = () => {
+      if (signal.aborted) return;
+      streams.current.delete(key);
+      fail('This preview is unavailable. Try again or refresh the list.');
+    };
     audio.addEventListener('error', failed, { signal });
     try {
       let clip: Clip;
-      const native = audio.canPlayType('application/vnd.apple.mpegurl');
+      const native = audio.canPlayType('application/vnd.apple.mpegurl') || audio.canPlayType('application/x-mpegURL');
       if (track.provider === 'epidemic') {
         const Hls = native ? null : (await import('hls.js')).default;
         if (signal.aborted) return;
@@ -129,7 +145,10 @@ export function useAudition(video?: RefObject<HTMLVideoElement | null>, seconds 
         startTime = Math.max(0, Math.min((clip.highlightMs || 0) / 1000, (audio.duration || seconds) - seconds));
         void start();
       }, { once: true, signal });
-      if (!destroy) audio.src = clip.previewUrl;
+      if (!destroy) {
+        audio.src = clip.previewUrl;
+        audio.load();
+      }
     } catch (e) {
       fail(errorText(e));
     }

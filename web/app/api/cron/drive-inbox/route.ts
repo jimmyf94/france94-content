@@ -38,6 +38,23 @@ export async function POST(request: Request) {
     }
   }
 
+  // One-off catalogue comparison for the latest review. Same single-use
+  // authorization as the account check. Normal polls never call either API.
+  if (request.headers.get('x-inbox-check') === 'weekly-music') {
+    const { compareTracks, reelBrief, titlesOnly } = await import('../../../../lib/music/compare');
+    try {
+      const current = await db.from('weekly_reel_reviews').select('id,attempts,week_start,duration_seconds')
+        .eq('status', 'ready').order('week_start', { ascending: false }).limit(1).maybeSingle();
+      if (current.error || !current.data) return failed('No current weekly review');
+      const reel = current.data;
+      const music = await compareTracks(await reelBrief(db, reel), Number(reel.duration_seconds));
+      return Response.json({ week: reel.week_start, version: reel.attempts, ...titlesOnly(music) },
+        { headers: { 'Cache-Control': 'private, no-store' } });
+    } catch {
+      return failed('Music comparison unavailable');
+    }
+  }
+
   const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at' | 'weekly_reels_dispatched_at') => db.from('drive_inbox_poll')
     .update({ [key]: new Date(now).toISOString() }).eq('request_id', poll.request_id);
   const dispatch = (inputs: Record<string, string>) =>

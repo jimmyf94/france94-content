@@ -71,10 +71,10 @@ function Weeks({ items }: { items: WeeklyReel[] }) {
   );
 }
 
-function Review({ draft }: { draft: WeeklyReel }) {
+function Review({ draft, compare }: { draft: WeeklyReel; compare: boolean }) {
   const [item, setItem] = useState(draft);
   const video = useRef<HTMLVideoElement>(null);
-  const [music, setMusic] = useState(false);
+  const [music, setMusic] = useState(compare && draft.status === 'ready');
   const [busy, setBusy] = useState(false);
   const [posted, setPosted] = useState(!!draft.postedWithAudio);
   const [media, setMedia] = useState<{ url: string; file?: File } | null>(null);
@@ -221,7 +221,7 @@ function Reload() {
   return <button type="button" className="text-[var(--accent)] underline" onClick={() => window.location.reload()}>Refresh</button>;
 }
 
-export function WeeklyReels({ id }: { id?: string }) {
+export function WeeklyReels({ id, compare = false }: { id?: string; compare?: boolean }) {
   const [items, setItems] = useState<WeeklyReel[] | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -231,7 +231,7 @@ export function WeeklyReels({ id }: { id?: string }) {
         const res = await fetch(id ? endpoint + '/' + id : endpoint, { cache: 'no-store', signal: controller.signal });
         if (controller.signal.aborted) return;
         if (res.status === 401) {
-          window.location.assign('/login?next=' + encodeURIComponent(window.location.pathname));
+          window.location.assign('/login?next=' + encodeURIComponent(window.location.pathname + window.location.search));
           return;
         }
         if (res.status === 404) return setError('This Reel is no longer available.');
@@ -254,7 +254,7 @@ export function WeeklyReels({ id }: { id?: string }) {
           <p role="alert" className="text-sm">{error} <Reload /></p>
         ) : !items ? (
           <p role="status" className="text-sm text-[var(--muted)]">Loading weekly Reels…</p>
-        ) : id ? <Review draft={items[0]} /> : <Weeks items={items} />}
+        ) : id ? <Review draft={items[0]} compare={compare} /> : <Weeks items={items} />}
       </div>
     </main>
   );

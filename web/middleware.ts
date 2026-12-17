@@ -14,6 +14,8 @@ function loginRedirect(req: NextRequest, path: string, error?: string): NextResp
 export async function middleware(req: NextRequest) {
   const path = req.nextUrl.pathname;
   const res = NextResponse.next({ request: req });
+  const next = path.startsWith('/content/weekly-reels/') && req.nextUrl.searchParams.get('music') === 'compare'
+    ? path + req.nextUrl.search : path;
 
   const supabase = createSupabaseMiddlewareClient(req, res);
   const {
@@ -24,7 +26,7 @@ export async function middleware(req: NextRequest) {
     if (path.startsWith('/api/')) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    return loginRedirect(req, path);
+    return loginRedirect(req, next);
   }
 
   if (!hasContentAppAccess(user)) {
@@ -32,7 +34,7 @@ export async function middleware(req: NextRequest) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
     await supabase.auth.signOut();
-    const redirect = loginRedirect(req, path, 'no_app_access');
+    const redirect = loginRedirect(req, next, 'no_app_access');
     // Carry the sign-out cookie changes (written to `res`) onto the redirect.
     for (const cookie of res.cookies.getAll()) {
       redirect.cookies.set(cookie);

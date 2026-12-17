@@ -60,6 +60,12 @@ function setup(t: TestContext, options: {
       return Response.json({ files: options.photo ? [{id:'photo', mimeType:'image/jpeg'}] : [] });
     }
     if (pathname === '/rest/v1/content_assets') return Response.json([]);
+    if (pathname === '/rest/v1/weekly_reel_reviews') {
+      calls.push('weekly-music');
+      assert.equal(searchParams.get('status'), 'eq.ready');
+      assert.equal(searchParams.get('limit'), '1');
+      return Response.json([]);
+    }
     if (pathname === '/rest/v1/weekly_reel_queue') {
       calls.push('weekly');
       return Response.json(options.weekly ? [{ week_start: '2026-12-07' }] : []);
@@ -176,3 +182,12 @@ for (const options of [{weekly:false}, {weekly:true, weeklyDispatched:true}, {we
     assert.ok(!calls.includes('compose'));
   });
 }
+
+test('music check is one-use and never dispatches, even if the latest edit is missing', async t => {
+  const { calls, post } = setup(t, { stories: true, weekly: true });
+  assert.equal((await post(randomUUID(), 'weekly-music')).status, 401);
+  assert.deepEqual(calls, []);
+  assert.equal((await post(undefined, 'weekly-music')).status, 502);
+  assert.equal((await post(undefined, 'weekly-music')).status, 401);
+  assert.deepEqual(calls, ['weekly-music']);
+});

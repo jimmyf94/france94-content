@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { comparisonRefs } from '@/lib/music/comparison-refs';
 import type { MusicTrack } from '@/lib/music/types';
 import type { WeeklyReel } from '@/lib/weekly-reels';
 import { errorText, keyFor, reference, request, type TrackRef } from './client';
@@ -13,12 +14,14 @@ type Props = {
   onPublished?: () => void;
   onBusy?: (busy: boolean) => void;
 };
-type Tab = 'music' | 'original_sound' | 'epidemic' | 'match' | 'favorites';
+type Tab = 'compare' | 'music' | 'original_sound' | 'epidemic' | 'match' | 'favorites';
 type Library = { favorites: TrackRef[]; selection: TrackRef | null; owner: boolean; epidemic: boolean };
-type Search = { tracks: MusicTrack[]; provider?: string; brief?: { query: string; label: string; genre: string } };
+type Brief = { query: string; label: string; genre: string };
+type Search = { tracks: MusicTrack[]; provider?: string; brief?: Brief };
+type Comparison = { brief: Brief } & Record<MusicTrack['provider'], { tracks: MusicTrack[]; error?: string }>;
 const muted = 'text-xs text-[var(--muted)]';
 const tabs = [
-  ['music', 'Trending'], ['original_sound', 'Original sounds'],
+  ['compare', 'Compare'], ['music', 'Trending'], ['original_sound', 'Original sounds'],
   ['match', 'Match Reel'], ['epidemic', 'Epidemic'], ['favorites', 'Favorites'],
 ] as const;
 const refresh = (track: TrackRef, signal: AbortSignal) =>
@@ -35,7 +38,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
-  const [tab, setTab] = useState<Tab>('music');
+  const [tab, setTab] = useState<Tab>(reel ? 'compare' : 'music');
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
   const [matchProvider, setMatchProvider] = useState<MusicTrack['provider']>();
@@ -43,12 +46,14 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
   const [reload, setReload] = useState(0);
   const [limit, setLimit] = useState(reel ? 3 : 10);
   const [results, setResults] = useState<Search>();
+  const [comparison, setComparison] = useState<Comparison>();
   const [failure, setFailure] = useState('');
   const [unavailable, setUnavailable] = useState<TrackRef[]>([]);
   const favorites = useRef<TrackRef[]>([]);
   const { player, audition, error, stop } = useAudition(video, reel?.duration_seconds);
   const id = reel?.id;
   const attempts = reel?.attempts;
+  const comparing = tab === 'compare';
   const isMatch = tab === 'match';
   const matchInstagram = (matchProvider ?? results?.provider ?? (library?.epidemic ? 'epidemic' : 'instagram')) === 'instagram';
   const epidemic = tab === 'epidemic' || (isMatch && !matchInstagram);
@@ -84,6 +89,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     const controller = new AbortController();
     const signal = controller.signal;
     setResults(undefined);
+    setComparison(undefined);
     setFailure('');
     setUnavailable([]);
     setLimit(id ? 3 : 10);
@@ -98,8 +104,15 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
         }
         return;
       }
-      const body = tab === 'match' ? { action: 'match', reel: {id, attempts}, source: matchProvider } : { action: 'search', source: tab, query };
       try {
+        if (tab === 'compare') {
+          const data = await request<Comparison>({
+            action: 'compare', reel: { id, attempts }, refs: comparisonRefs(window.location.search, attempts!),
+          }, undefined, signal);
+          if (!signal.aborted) setComparison(data);
+          return;
+        }
+        const body = tab === 'match' ? { action: 'match', reel: {id, attempts}, source: matchProvider } : { action: 'search', source: tab, query };
         const data = await request<Search>(body, undefined, signal);
         if (!signal.aborted) setResults(data);
       } catch (e) {
@@ -155,29 +168,34 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     const selected = keyFor(selection) === key;
     const phase = player?.key === key ? player.phase : undefined;
     const preview = track.previewUrl || track.provider === 'epidemic';
+    const control = phase === 'playing' ? 'Stop' : phase === 'preparing' ? 'Cancel' : 'Play';
     return (
-      <div key={key} className="flex min-w-0 items-center gap-2 py-2.5">
-        <button type="button" disabled={busy || !preview} title={!preview ? 'No in-app preview' : undefined}
-          aria-label={(phase === 'playing' ? 'Stop ' : 'Preview ') + track.title}
-          className="relative grid size-11 shrink-0 place-items-center overflow-hidden rounded-lg bg-[var(--border)] disabled:opacity-50"
-          onClick={() => void audition(track)}>
-          {track.cover && <img alt="" loading="lazy" referrerPolicy="no-referrer" src={track.cover}
-            className="absolute inset-0 size-full object-cover opacity-50" onError={e => { e.currentTarget.hidden = true; }} />}
-          <span aria-hidden className="relative text-white drop-shadow-lg">
-            {phase === 'preparing' ? '…' : phase === 'playing' ? '■' : preview ? '▶' : '♫'}
-          </span>
-        </button>
+      <div key={key} className="flex min-w-0 items-center gap-1.5 py-1.5">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" title={track.title}>{track.title}</p>
-          <p className={muted + ' truncate'} title={byline(track)}>{byline(track)}</p>
-          <div className={muted + ' flex flex-wrap gap-x-2'}>
-            {track.openUrl && <a className="underline underline-offset-2" href={track.openUrl} target="_blank" rel="noreferrer">
-              {track.provider === 'instagram' ? 'Instagram ↗' : 'Epidemic ↗'}
-            </a>}
-            {!preview && !track.openUrl && 'Preview unavailable'}
-            {phase === 'play' && 'Tap play again'}
-            {phase === 'playing' && <span className="text-[var(--accent)]">Playing preview</span>}
-          </div>
+          <button type="button" disabled={busy || !preview} onClick={() => void audition(track)}
+            aria-label={(preview ? control : 'No preview for') + ' ' + track.title + ' by ' + track.artist}
+            className="group flex w-full items-center gap-2 rounded-lg text-left focus-visible:outline-[var(--accent)]">
+            <span className={'relative grid size-11 shrink-0 place-items-center overflow-hidden rounded-lg ' +
+              (phase ? 'bg-[var(--accent)] text-black' : 'bg-[var(--border)] text-white group-hover:ring-1 group-hover:ring-[var(--accent)]')}>
+              {track.cover && !phase && <img alt="" loading="lazy" referrerPolicy="no-referrer" src={track.cover}
+                className="absolute inset-0 size-full object-cover opacity-40" onError={e => { e.currentTarget.hidden = true; }} />}
+              <span aria-hidden className="relative text-center text-[10px] font-semibold leading-tight">
+                <span className="block text-sm">{phase === 'preparing' ? '…' : phase === 'playing' ? '■' : preview ? '▶' : '♫'}</span>
+                {preview && control}
+              </span>
+            </span>
+            <span className="min-w-0">
+              <span className={'line-clamp-2 break-words text-sm font-medium ' + (phase ? 'text-[var(--accent)]' : '')} title={track.title}>{track.title}</span>
+              <span className={muted + ' block truncate'} title={byline(track)}>{byline(track)}</span>
+              {phase === 'play' && <span role="status" className={muted}>Tap Play again to start</span>}
+              {!preview && <span className={muted}>No Studio preview</span>}
+            </span>
+          </button>
+          {!preview && !comparing && track.openUrl && (
+            <a className={muted + ' ml-[52px] underline underline-offset-2'} href={track.openUrl} target="_blank" rel="noreferrer">
+              Open in Instagram ↗
+            </a>
+          )}
         </div>
         <button className="min-h-11 min-w-8 text-xl text-[var(--accent)]" type="button" disabled={!canEdit}
           aria-label={(saved ? 'Unfavorite ' : 'Favorite ') + track.title} aria-pressed={!!saved}
@@ -190,20 +208,46 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
     );
   }
 
+  function group(provider: MusicTrack['provider'], data: Comparison) {
+    const { tracks, error } = data[provider];
+    const meta = provider === 'instagram';
+    const name = meta ? 'Instagram' : 'Epidemic Sound';
+    const choices = tracks.filter(t => !meta || t.previewUrl).slice(0, 3);
+    return (
+      <section key={provider} aria-label={name} className="space-y-1">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+          <h3 className="text-sm font-semibold">{name}</h3>
+          <span className={muted}>{meta ? 'Style + trends' : 'Scene match'}</span>
+        </div>
+        {error && <p className={muted} role="status">{error}</p>}
+        {!error && choices.length < 3 && (
+          <p className={muted}>{meta
+            ? 'Only tracks with a Studio preview appear here. Instagram limits playback for some titles.'
+            : 'Fewer than three tracks matched this edit.'}</p>
+        )}
+        {!meta && choices.length > 0 && <p className={muted}>New previews use 100 credits each on Free.</p>}
+        <div className="divide-y divide-[var(--border)]">{choices.map(t => row(t))}</div>
+      </section>
+    );
+  }
+
+  const controls = reel && library && onPublished && (
+    <ReelSoundtrack key={keyFor(selection)} reel={reel} selected={selection} owner={library.owner} onClose={stop}
+      onPublishing={value => { setBusy(value); onBusy?.(value); }} onPublished={onPublished} />
+  );
   return (
     <section aria-label="Music selection" className="min-w-0 space-y-3">
-      {reel && library && onPublished && (
+      {reel && library && onPublished && (!comparing || selection) && (
         <div className="mb-4 border-b border-[var(--border)] pb-4">
           {selection ? <>
             <p className={muted}>Saved for week {reel.week_number} · {selection.provider === 'instagram' ? 'Instagram' : 'Epidemic Sound'}</p>
             {row(selection, true)}
           </> : <p className={muted + ' mb-2'}>Play a track over the muted Reel. Select saves your choice for this edit.</p>}
-          <ReelSoundtrack key={keyFor(selection)} reel={reel} selected={selection} owner={library.owner} onClose={stop}
-            onPublishing={value => { setBusy(value); onBusy?.(value); }} onPublished={onPublished} />
+          {controls}
         </div>
       )}
       <div className="flex flex-wrap gap-1.5" aria-label="Catalogues">
-        {tabs.map(([value, name]) => (reel || value !== 'match') && (
+        {tabs.map(([value, name]) => (reel || (value !== 'match' && value !== 'compare')) && (
           <button key={value} type="button" disabled={busy || (value === 'favorites' && !library)}
             aria-pressed={tab === value} onClick={() => switchTab(value)}
             className={'min-h-9 rounded-lg px-2.5 text-xs font-medium ' + (tab === value
@@ -235,7 +279,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
         <button className="mt-1 text-xs text-[var(--accent)]" disabled={busy} onClick={() => switchTab(matchInstagram ? 'music' : 'epidemic', matchInstagram ? results.brief!.genre : results.brief!.query)}>Edit search →</button>
       </div>}
       {instagram && <p className={muted}>{query ? 'Instagram results' : 'Trending on Instagram'} · {tab === 'music' ? 'Music' : 'Original audio'} available to Studio</p>}
-      {(epidemic || (tab === 'favorites' && results?.tracks.some(t => t.provider === 'epidemic')) || selection?.provider === 'epidemic') &&
+      {!comparing && (epidemic || (tab === 'favorites' && results?.tracks.some(t => t.provider === 'epidemic')) || selection?.provider === 'epidemic') &&
         <p className={muted}>Epidemic Sound · New previews use 100 credits on Free. Search is free.</p>}
       {isMatch && <p className={muted}>Based on the sports and scenes in this edit. No video is uploaded.</p>}
       {(notice || error) && <p role="alert" className="text-sm text-[var(--warn)]">{error || notice}</p>}
@@ -248,6 +292,18 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
           </p>}
           <button className="mt-2 text-[var(--accent)]" onClick={() => setReload(n => n + 1)}>Try again</button>
         </div>
+      ) : comparing && comparison ? (
+        <>
+          <div>
+            <p className="text-sm font-medium text-[var(--accent)]">{comparison.brief.label}</p>
+            <p className={muted + ' leading-relaxed'}>Tap a title to restart the muted Reel with that track. Select saves your choice.</p>
+          </div>
+          {group('instagram', comparison)}
+          {group('epidemic', comparison)}
+          {(comparison.instagram.error || comparison.epidemic.error) && (
+            <button type="button" className="cockpit-btn-secondary" disabled={busy} onClick={() => setReload(n => n + 1)}>Retry comparison</button>
+          )}
+        </>
       ) : !results ? <p role="status" className={muted}>Finding tracks…</p> : (
         <>
           {!results.tracks.length && !unavailable.length && <p className={muted}>
@@ -267,6 +323,7 @@ export function MusicPanel({ reel, video, onPublished, onBusy }: Props) {
           </div>}
         </>
       )}
+      {comparing && !selection && controls}
     </section>
   );
 }

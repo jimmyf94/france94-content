@@ -175,7 +175,7 @@ test('withdrawn or changed Reels cannot trigger matching, account access, export
   state.apps = ['*'];
   for (const attempts of [1, 2]) {
     state.withdrawn = attempts === 2;
-    for (const action of ['match', 'library', 'select']) {
+    for (const action of ['compare', 'match', 'library', 'select']) {
       const res = await music({ action, reel: { ...reel, attempts }, ...(action === 'select' && { track: instagram }) });
       assert.equal(res.status, 400);
     }
@@ -227,4 +227,16 @@ test('no Epidemic key disables that source while Instagram trends and saved trac
   assert.deepEqual(matched.tracks[0].tags, ['Trending']);
   assert.equal(external[1].url.searchParams.get('search_query'), 'drum and bass');
   assert.ok(!external[2].url.searchParams.has('search_query'));
+});
+
+test('comparison reads only eligible clips, tolerates link-only results and never publishes, saves or streams', async t => {
+  const { db, external } = setup(t);
+  const res = await music({ action: 'compare', reel });
+  const data = await res.json();
+  assert.equal(data.epidemic.tracks[0].id, epidemic.id);
+  assert.deepEqual(data.instagram.tracks, []);
+  assert.ok(db.every(call => call.method === 'GET'));
+  assert.ok(external.every(call => call.method === 'GET' && !/stream|publish|analytics|download/.test(call.url.pathname)));
+  assert.equal((await music({ action: 'compare', reel, refs: { instagram: ['../media'], epidemic: [] } })).status, 400);
+  assert.equal((await music({ action: 'compare', reel }, { origin: '' })).status, 403);
 });

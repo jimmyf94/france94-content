@@ -2,7 +2,7 @@ import type { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { getEpidemicTrack, previewEpidemic, searchEpidemic } from '@/lib/music/epidemic';
 import { getInstagramAudio, searchInstagram } from '@/lib/music/instagram';
-import { musicBrief } from '@/lib/music/match';
+import { compareTracks, reelBrief } from '@/lib/music/compare';
 import { musicFailure, revision, studioRequest, visibleRevision } from '@/lib/music/server';
 import { type MusicTrack, MusicError } from '@/lib/music/types';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
@@ -21,6 +21,10 @@ const action = z.discriminatedUnion('action', [
   z.object({ action: z.literal('library'), reel: revision.optional() }).strict(),
   z.object({ action: z.literal('search'), source: z.enum(['music', 'original_sound', 'epidemic']),
     query: z.string().trim().max(200) }).strict(),
+  z.object({ action: z.literal('compare'), reel: revision, refs: z.object({
+    instagram: z.array(z.string().regex(/^[1-9]\d{0,19}$/)).max(3),
+    epidemic: z.array(epidemicId).max(3),
+  }).strict().optional() }).strict(),
   z.object({ action: z.literal('match'), reel: revision, source: z.enum(['instagram', 'epidemic']).optional() }).strict(),
   z.object({ action: z.literal('preview'), id: epidemicId, duration: z.number().positive().max(60) }).strict(),
   z.object({ action: z.literal('favorite'), track: ref, save: z.boolean() }).strict(),
@@ -70,15 +74,13 @@ export async function POST(req: NextRequest) {
         if (error) throw new Error();
         return reelResponse({ saved: input.save });
       }
+      case 'compare':
       case 'match': {
         const reel = await visibleRevision(input.reel);
-        const snapshot = await db.from('weekly_reel_drafts').select('asset_ids').eq('id', reel.id)
-          .eq('attempts', reel.attempts).maybeSingle();
-        if (snapshot.error || !snapshot.data?.asset_ids?.length) throw new Error();
-        const videos = await db.from('weekly_reel_videos').select('activity,visual_summary')
-          .eq('week_start', reel.week_start).in('id', snapshot.data.asset_ids);
-        if (videos.error || !videos.data.length) throw new MusicError('invalid', 'No eligible clips to match.');
-        const brief = musicBrief(videos.data);
+        const brief = await reelBrief(db, reel);
+        if (input.action === 'compare') {
+          return reelResponse(await compareTracks(brief, Number(reel.duration_seconds), user, input.refs));
+        }
         const provider = input.source ?? (process.env.EPIDEMIC_SOUND_API_KEY?.trim() ? 'epidemic' : 'instagram');
         if (provider === 'epidemic') {
           return reelResponse({ brief, provider, tracks: await searchEpidemic(brief.query, user) });

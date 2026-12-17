@@ -74,17 +74,21 @@ function tracksFrom(rows: unknown): MusicTrack[] {
   return [...tracks.values()];
 }
 
-export async function searchEpidemic(query: string, actorId?: string): Promise<MusicTrack[]> {
+export async function searchEpidemic(query: string, actorId?: string, bpm?: number): Promise<MusicTrack[]> {
   const term = query.trim();
   if (term.length > 500) throw new MusicError('invalid', 'Limit your search to 500 characters.');
   // The provider's ascending relevance order would give us the weakest matches first.
   const params = new URLSearchParams({ limit: '20', sort: term ? 'Relevance' : 'Popularity', order: 'desc' });
   if (term) params.set('term', term);
+  if (bpm) {
+    params.set('bpmMin', String(bpm - 2));
+    params.set('bpmMax', String(bpm + 2));
+  }
   const result = await read('search?' + params, actorId);
   return tracksFrom(z.object({ tracks: z.array(z.unknown()) }).safeParse(result).data?.tracks);
 }
 
-export async function getEpidemicTrack(id: string, actorId: string): Promise<MusicTrack> {
+export async function getEpidemicTrack(id: string, actorId?: string): Promise<MusicTrack> {
   if (!trackId.test(id)) throw invalid();
   const rows = await read('metadata?trackId=' + id, actorId);
   const track = tracksFrom(rows).find(item => item.id === id);
