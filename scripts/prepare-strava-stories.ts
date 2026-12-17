@@ -23,6 +23,11 @@ export type StoryMatch = {
 const drafts = 'strava_story_drafts';
 const matches = 'strava_story_matches';
 
+export function storyRecolor({ discipline, filename }: Pick<StoryMatch, 'discipline' | 'filename'>) {
+  const color = discipline === 'Swimming' ? 'white' : 'orange';
+  return filename.endsWith('_' + color + '.png') ? undefined : color;
+}
+
 async function render(drive: drive_v3.Drive, match: StoryMatch): Promise<Buffer> {
   const metadata = async (fileId: string) => (await drive.files.get({
     fileId, supportsAllDrives: true, fields: 'name,mimeType,parents,trashed',
@@ -40,8 +45,7 @@ async function render(drive: drive_v3.Drive, match: StoryMatch): Promise<Buffer>
     await writeFile(sourcePath, await fetchDriveFileMedia(drive, match.drive_file_id, maxAnalysisFileBytes()));
     await renderStravaStory({
       sourcePath, overlayPath, outputPath, mediaType: match.media_type,
-      // Stats-only exports (e.g. pool swims) often have only a monochrome variant.
-      recolorOrange: !match.filename.endsWith('_orange.png'),
+      recolor: storyRecolor(match),
     });
     return readFile(outputPath);
   });

@@ -19,11 +19,11 @@ type StoryInputs = {
   overlayPath: string;
   outputPath: string;
   mediaType: 'image' | 'video';
-  recolorOrange?: boolean;
+  recolor?: 'white' | 'orange';
 };
 
 /** One transparent layer shared by the photo and video renderers. */
-async function storyLayer(overlayPath: string, recolorOrange = false): Promise<Buffer> {
+async function storyLayer(overlayPath: string, recolor: StoryInputs['recolor']): Promise<Buffer> {
   const png = sharp(overlayPath, { limitInputPixels: 4096 * 4096 });
   const meta = await png.metadata();
   if (meta.format !== 'png' || !meta.hasAlpha) throw new Error('Expected a transparent recap PNG');
@@ -36,16 +36,14 @@ async function storyLayer(overlayPath: string, recolorOrange = false): Promise<B
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  // Some stats exports have only monochrome artwork. Keep its exact alpha,
-  // including antialiased edges and translucent details.
+  // When the preferred variant is missing, change the ink without touching alpha.
+  const ink = recolor === 'white' ? [255, 255, 255] : [252, 82, 0];
   let hasInk = false;
   for (let i = 0; i < data.length; i += 4) {
     if (!data[i + 3]) continue;
     hasInk = true;
-    if (!recolorOrange) break;
-    data[i] = 0xfc;
-    data[i + 1] = 0x52;
-    data[i + 2] = 0;
+    if (!recolor) break;
+    data.set(ink, i);
   }
   if (!hasInk) throw new Error('Empty recap PNG');
 
@@ -62,7 +60,7 @@ async function storyLayer(overlayPath: string, recolorOrange = false): Promise<B
 }
 
 export async function renderStravaStory(opts: StoryInputs): Promise<void> {
-  const layer = await storyLayer(opts.overlayPath, opts.recolorOrange);
+  const layer = await storyLayer(opts.overlayPath, opts.recolor);
   if (opts.mediaType === 'image') {
     await sharp(opts.sourcePath)
       .autoOrient()

@@ -2,7 +2,21 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createClient } from '@supabase/supabase-js';
 
-import { prepareStories, type StoryMatch } from './prepare-strava-stories.js';
+import { prepareStories, storyRecolor, type StoryMatch } from './prepare-strava-stories.js';
+
+test('swim overlays stay white, bike and run use orange, regardless of available variants', () => {
+  for (const layout of ['stats', 'recap']) {
+    const ink = (discipline: string, color: string) =>
+      storyRecolor({ discipline, filename: 'workout_' + layout + '_' + color + '.png' });
+    assert.equal(ink('Swimming', 'white'), undefined);
+    assert.equal(ink('Swimming', 'orange'), 'white');
+    assert.equal(ink('Swimming', 'black'), 'white');
+    for (const discipline of ['Running', 'Cycling']) {
+      assert.equal(ink(discipline, 'orange'), undefined);
+      assert.equal(ink(discipline, 'white'), 'orange');
+    }
+  }
+});
 
 const id = 'a57b9d1c-24c1-43c5-ab46-e7f0c0cac5ef';
 const match: StoryMatch = {

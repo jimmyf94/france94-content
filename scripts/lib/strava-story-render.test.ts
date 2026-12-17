@@ -50,10 +50,25 @@ test('monochrome stats use orange ink without changing their opacity', async () 
     await sharp({ create: { width: 108, height: 192, channels: 3, background: 'white' } }).jpeg().toFile(sourcePath);
     for (const color of ['white', 'black']) {
       const overlayPath = await overlay(dir, color, 0.5);
-      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolorOrange: true });
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolor: 'orange' });
       const [r, g, b] = await pixel(outputPath, 540, 960);
       assert.ok(r > 248 && Math.abs(g - 168) < 5 && Math.abs(b - 127) < 5);
       assert.ok((await pixel(outputPath, 540, 1100)).every(channel => channel > 250));
+    }
+  });
+});
+
+test('swim stats keep native white or recolor to white with the original alpha and no fade', async () => {
+  await withTempDir('story-swim-', async dir => {
+    const sourcePath = path.join(dir, 'source.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    await sharp({ create: { width: 108, height: 192, channels: 3, background: '#404040' } }).jpeg().toFile(sourcePath);
+    for (const color of ['white', 'black', '#FC5200']) {
+      const overlayPath = await overlay(dir, color, 0.5);
+      const recolor = color === 'white' ? undefined : 'white';
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolor });
+      assert.ok((await pixel(outputPath, 540, 960)).every(channel => Math.abs(channel - 160) < 5));
+      assert.ok((await pixel(outputPath, 540, 1100)).every(channel => Math.abs(channel - 64) < 5));
     }
   });
 });
