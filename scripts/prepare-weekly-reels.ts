@@ -17,23 +17,20 @@ export type WeeklyJob = {
 const drafts = 'weekly_reel_drafts';
 const afterMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
-// Mixkit Stock Music Free License. Keep the master in the owner's private Drive.
-// Pin the recording so edits or replacements cannot silently break the beat grid.
-const track = 'France94 Studio - Trap Electro Vibes - Mixkit 126.mp3';
+// Mixkit Stock Music Free License. The worker verifies the exact recording
+// so a corrupt transfer or a different master cannot silently shift the cuts.
 const trackHash = '7c82480484f0e689bf7a3ef98c4eeef7e7502ef8bc3684363f2433a9b1c2e916';
 
-async function soundtrack(drive: Awaited<ReturnType<typeof getDriveClient>>) {
-  const { data } = await drive.files.list({
-    q: "trashed=false and name='" + track + "'", fields: 'files(id,size,md5Checksum)', pageSize: 10,
-  });
-  const master = data.files?.find(f => f.md5Checksum === '5052d5cb830e304ea6ec704274d309c0');
-  if (!master?.id) throw new Error('Missing weekly music');
-  const bytes = await fetchDriveFileMedia(drive, master.id, 5 * 1024 * 1024);
+export async function soundtrack(db: SupabaseClient) {
+  const { data, error } = await db.from('weekly_reel_music').select('part,audio_base64')
+    .eq('sha256', trackHash).order('part');
+  if (error || !data?.length || data.some((row, i) => row.part !== i)) throw new Error('Missing weekly music');
+  const bytes = Buffer.concat(data.map(row => Buffer.from(row.audio_base64, 'base64')));
   if (createHash('sha256').update(bytes).digest('hex') !== trackHash) throw new Error('Changed track');
   return bytes;
 }
 
-async function composeFromDrive(job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) {
+async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) {
   const drive = await getDriveClient();
   const metadata = async (fileId: string) => (await drive.files.get({
     fileId, supportsAllDrives: true, fields: 'name,mimeType,parents,trashed,md5Checksum',
@@ -42,10 +39,14 @@ async function composeFromDrive(job: WeeklyJob, videos: WeeklyVideo[], clips: We
   if (folder.trashed || !folder.parents?.includes(job.parent_id) || animation.trashed ||
       !animation.parents?.includes(job.folder_id) || animation.name !== job.filename ||
       !job.filename.endsWith('_bilan_animation_white.webm') || animation.mimeType !== 'video/webm') {
+    console.warn('Classic folder or export unavailable');
     throw new Error('Missing Classic export');
   }
   const [recap, music] = await Promise.all([
-    fetchDriveFileMedia(drive, job.recap_id, 20 * 1024 * 1024), soundtrack(drive),
+    fetchDriveFileMedia(drive, job.recap_id, 20 * 1024 * 1024), soundtrack(db).catch(() => {
+      console.warn('Music unavailable');
+      throw new Error('Music unavailable');
+    }),
   ]);
   return renderWeeklyReel(recap, music, videos, clips, async video => {
     const source = await metadata(video.drive_file_id);
@@ -93,7 +94,8 @@ async function stillEligible(db: SupabaseClient, job: WeeklyJob) {
 
 export async function prepareWeeklyReel(
   db: SupabaseClient,
-  compose: (job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) => Promise<WeeklyCut> = composeFromDrive,
+  compose: (job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) => Promise<WeeklyCut> =
+    (job, videos, clips) => composeFromDrive(db, job, videos, clips),
   notify: typeof sendPushover = sendPushover,
 ) {
   const result = { rendered: 0, notified: 0, failed: 0 };

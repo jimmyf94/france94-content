@@ -188,3 +188,20 @@ test('withdrawing the weekly animation or footage suppresses the review alert', 
   assert.deepEqual(await run(), { rendered: 1, notified: 0, failed: 0 });
   assert.deepEqual(calls, ['insert', 'clips', 'render', 'upload', 'saved', 'verify']);
 });
+
+test('rejects missing parts and changed soundtrack bytes before rendering', async () => {
+  const { soundtrack } = await import('./prepare-weekly-reels.js');
+  const db = (parts: number[]) => createClient('https://db.invalid','test',{
+    auth: { persistSession: false },
+    global: { fetch: async input => {
+      const url = new URL(String(input));
+      assert.equal(url.pathname, '/rest/v1/weekly_reel_music');
+      assert.equal(url.searchParams.get('order'), 'part.asc');
+      assert.match(url.searchParams.get('sha256')!, /^eq\.[a-f0-9]{64}$/);
+      return Response.json(parts.map(part => ({part,audio_base64:'YQ=='})));
+    } },
+  });
+  await assert.rejects(soundtrack(db([])), /Missing/);
+  await assert.rejects(soundtrack(db([0,2])), /Missing/);
+  await assert.rejects(soundtrack(db([0,1])), /Changed/);
+});
