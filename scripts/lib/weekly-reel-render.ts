@@ -4,20 +4,24 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
 import { probeVideo, withTempDir } from './video-preprocess.js';
-import { renderWeeklyClip } from './weekly-reel-clip.js';
-import { weeklyReelPlan, type WeeklyExcerpt, type WeeklyMedia } from './weekly-reel-plan.js';
-import { writeWeeklyScore } from './weekly-reel-score.js';
 
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const run = promisify(execFile);
 const flags = ['-nostdin', '-y', '-loglevel', 'error', '-abort_on', 'empty_output_stream'];
 // The default VP9 decoder drops WebM alpha, which would turn the entire final shot black.
 const vp9 = ['-threads', '2', '-c:v', 'libvpx-vp9', '-protocol_whitelist', 'file'];
+const fps = 30;
+const sampleRate = 48000;
+const maxBytes = 50 * 1024 * 1024;
+const stillFrames = fps * 2.5;
+// MP4 durations can be rounded to microseconds. Never lose a partial last frame.
+const framesFor = (seconds: number) => Math.ceil((seconds - 0.000001) * fps);
 
 async function stackLength(path: string) {
   const probe = await probeVideo(path);
   const duration = probe.durationSeconds ?? 0;
-  if (probe.width !== 1080 || probe.height !== 1920 || duration < 1 || duration > 45) {
+  if (probe.width !== 1080 || probe.height !== 1920 ||
+      !Number.isFinite(duration) || duration < 1 || duration > 45) {
     throw new Error('Unexpected weekly animation dimensions or duration');
   }
   // Test decoded pixels instead of trusting a stream tag.
@@ -25,72 +29,102 @@ async function stackLength(path: string) {
     '-vf', 'alphaextract,scale=108:192:flags=area', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'],
   { encoding: 'buffer', timeout: 20_000 });
   if (!stdout.some(v => v < 16) || !stdout.some(v => v > 100)) throw new Error('Missing transparent Stack artwork');
-  return Math.round(duration * 30);
+  return framesFor(duration);
 }
 
 export type WeeklyCut = {
   mp4: Buffer; seconds: number; assetIds: string[]; videoCount: number; photoCount: number;
 };
 
-export async function renderWeeklyReel(
-  stack: Buffer, assets: WeeklyMedia[], excerpts: WeeklyExcerpt[], download: (asset: WeeklyMedia) => Promise<Buffer>,
+export async function renderWeeklyReel<T extends { asset_id: string; media_type: 'video' | 'image' }>(
+  stack: Buffer, stories: T[], download: (story: T) => Promise<Buffer>,
 ): Promise<WeeklyCut> {
+  if (!stories.length) throw new Error('No Stories to assemble');
   return withTempDir('fr94-weekly-', async dir => {
     const stackPath = join(dir, 'stack.webm');
+    const output = join(dir, 'weekly.mp4');
     await writeFile(stackPath, stack);
     const stackFrames = await stackLength(stackPath);
-    const shots = weeklyReelPlan(assets, excerpts, stackFrames);
-    const frames = shots.reduce((total, shot) => total + shot.frames, 0);
-    const seconds = frames / 30;
-    const start = (frames - stackFrames) / 30;
-    const files = new Map<string, string>();
-    const list: string[] = [];
-    let photos = 0;
-    for (const [i, shot] of shots.entries()) {
-      const { asset } = shot;
-      let path = files.get(asset.id);
-      if (!path) {
-        path = join(dir, 'source-' + i);
-        await writeFile(path, await download(asset));
-        files.set(asset.id, path);
-        if (asset.media_type === 'image') photos++;
-      }
-      const filename = 'shot-' + i + '.mp4';
-      await renderWeeklyClip({ path, mediaType: asset.media_type, outputPath: join(dir, filename),
-        frames: shot.frames, offset: shot.offset, reverseZoom: photos % 2 === 0 });
-      list.push('file ' + filename);
+    const inputs: string[] = [];
+    const filters: string[] = [];
+    const cuts: string[] = [];
+    let totalFrames = 0;
+    let photoCount = 0;
+
+    // One continuous AAC encode avoids a priming delay at each cut. Give every
+    // shot an exact sample count, including clips with short or missing sound.
+    function append(index: number, frames: number, hasAudio: boolean) {
+      const samples = frames * (sampleRate / fps);
+      const audio = hasAudio
+        ? `[${index}:a:0]aresample=${sampleRate}:async=1:first_pts=0,apad`
+        : `anullsrc=r=${sampleRate}:cl=stereo`;
+      filters.push(`${audio},atrim=end_sample=${samples},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=N/SR/TB[a${index}]`);
+      cuts.push(`[v${index}][a${index}]`);
+      totalFrames += frames;
     }
 
-    const cuts = join(dir, 'shots.ffconcat');
-    const score = join(dir, 'score.wav');
-    const output = join(dir, 'weekly.mp4');
-    await writeFile(cuts, list.join('\n') + '\n');
-    await writeWeeklyScore(score, seconds, start);
+    for (const [i, story] of stories.entries()) {
+      const still = story.media_type === 'image';
+      const path = join(dir, 'story-' + i + (still ? '.jpg' : '.mp4'));
+      await writeFile(path, await download(story));
+      inputs.push('-threads', '1', '-protocol_whitelist', 'file');
+      if (still) {
+        photoCount++;
+        inputs.push('-framerate', String(fps));
+      }
+      inputs.push('-i', path);
+      const probe = still ? null : await probeVideo(path);
+      const duration = probe?.durationSeconds ?? 0;
+      if (!still && (!Number.isFinite(duration) || duration <= 0 || duration > 16)) {
+        throw new Error('Invalid Story duration');
+      }
+      const frames = still ? stillFrames : framesFor(duration);
+      if (frames < 1) throw new Error('No Story frames');
+      // These frames already include their recap. Preserve the full image and
+      // let FFmpeg apply any display rotation before the geometry check.
+      filters.push(`[${i}:V:0]setpts=PTS-STARTPTS,fps=${fps}:round=up,format=yuv420p,setsar=1,` +
+        `tpad=stop_mode=clone:stop=${frames - 1},trim=end_frame=${frames}[v${i}]`);
+      append(i, frames, probe?.hasAudio ?? false);
+    }
 
-    // Reconstruct the animation's variable frame times. Only the lettering casts
-    // a shadow, so the transparent areas keep the original colour of the footage.
-    const filter = [
-      '[0:v]fps=30,setpts=PTS-STARTPTS[base]',
-      '[1:v]format=yuva420p,fps=30,setpts=PTS-STARTPTS+' + start + '/TB,split[letters][mask]',
-      "[mask]lutyuv=y=16:u=128:v=128,boxblur=lr=0:ar=8:ap=2,lut=a='min(val*2.7,255)'[shadow]",
-      '[base][shadow]overlay=0:3:enable=gte(t\\,' + start + ')[shaded]',
-      '[shaded][letters]overlay=0:0:enable=gte(t\\,' + start + ')[out]',
-    ].join(';');
+    // Respect the original variable timestamps, including the final totals hold.
+    const last = stories.length;
+    inputs.push(...vp9, '-i', stackPath);
+    filters.push(
+      `color=c=0x0c111a:s=1080x1920:r=${fps},trim=end_frame=${stackFrames}[navy]`,
+      `[${last}:v:0]setpts=PTS-STARTPTS,format=yuva420p,fps=${fps}:round=up[stack]`,
+      `[navy][stack]overlay=eof_action=repeat:format=yuv420,setsar=1[v${last}]`,
+    );
+    append(last, stackFrames, false);
+    filters.push(
+      `${cuts.join('')}concat=n=${cuts.length}:v=1:a=1[video][audio]`,
+      `[video]setpts=N/(${fps}*TB)[outv]`,
+      '[audio]asetpts=N/SR/TB[outa]',
+    );
+
+    const seconds = totalFrames / fps;
+    // Reserve room for AAC, two seconds of encoder buffering and MP4 overhead.
+    // The full week and its final Stack must fit even when several rides are long.
+    const audioKbps = 160;
+    const kbps = Math.min(12000, Math.floor(maxBytes * 8 * 0.97 / 1000 / (seconds + 2)) - audioKbps);
+    if (kbps <= 0) throw new Error('Weekly Reel exceeds storage capacity');
     await run(bin, [
-      ...flags, '-filter_complex_threads', '2', '-threads', '3', '-protocol_whitelist', 'file',
-      '-f', 'concat', '-safe', '1', '-i', cuts, ...vp9, '-i', stackPath, '-i', score,
-      '-filter_complex', filter, '-map', '[out]', '-map', '2:a:0',
+      ...flags, '-filter_complex_threads', '2', ...inputs,
+      '-filter_complex', filters.join(';'), '-map', '[outv]', '-map', '[outa]',
       '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '3', '-preset', 'veryfast',
-      '-crf', '18', '-maxrate', Math.min(11500, Math.floor(360000 / seconds)) + 'k', '-bufsize', '12M',
-      '-r', '30', '-g', '60', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
-      '-t', String(seconds), '-movflags', '+faststart', output,
-    ], { timeout: 300_000 });
+      '-crf', '17', '-maxrate', kbps + 'k', '-bufsize', 2 * kbps + 'k',
+      '-r', String(fps), '-g', '60', '-c:a', 'aac', '-b:a', audioKbps + 'k', '-ar', String(sampleRate), '-ac', '2',
+      '-movflags', '+faststart', output,
+    ], { timeout: 600_000 });
     const check = await probeVideo(output);
     if (!check.hasAudio || check.width !== 1080 || check.height !== 1920 ||
-        Math.abs((check.durationSeconds ?? 0) - seconds) > .05 || (await stat(output)).size > 50 * 1024 * 1024) {
+        Math.abs((check.durationSeconds ?? 0) - seconds) > 0.01 || (await stat(output)).size > maxBytes) {
       throw new Error('Incomplete weekly Reel');
     }
-    return { mp4: await readFile(output), seconds, assetIds: [...files.keys()], videoCount: files.size - photos, photoCount: photos };
+    return {
+      mp4: await readFile(output), seconds, assetIds: stories.map(s => s.asset_id),
+      videoCount: stories.length - photoCount, photoCount,
+    };
   });
 }

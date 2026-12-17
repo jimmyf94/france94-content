@@ -28,7 +28,10 @@ export function storyRecolor({ discipline, filename }: Pick<StoryMatch, 'discipl
   return filename.endsWith('_' + color + '.png') ? undefined : color;
 }
 
-async function render(drive: drive_v3.Drive, match: StoryMatch): Promise<Buffer> {
+export type StorySource = Pick<StoryMatch, 'root_id' | 'folder_id' | 'overlay_id' | 'filename' |
+  'discipline' | 'drive_file_id' | 'media_type' | 'asset_id'>;
+
+export async function renderStoryFromDrive(drive: drive_v3.Drive, match: StorySource): Promise<Buffer> {
   const metadata = async (fileId: string) => (await drive.files.get({
     fileId, supportsAllDrives: true, fields: 'name,mimeType,parents,trashed',
   })).data;
@@ -135,7 +138,7 @@ async function main() {
     auth: { persistSession: false, autoRefreshToken: false },
   });
   let drive: drive_v3.Drive | undefined;
-  const result = await prepareStories(db, async row => render(drive ??= await getDriveClient(), row));
+  const result = await prepareStories(db, async row => renderStoryFromDrive(drive ??= await getDriveClient(), row));
   console.log('Story drafts:', result);
   if (result.failed) process.exitCode = 1;
 }

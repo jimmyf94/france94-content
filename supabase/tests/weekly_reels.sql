@@ -139,4 +139,136 @@ do $$ begin
   update weekly_reel_drafts set status='shared';
   assert not exists(select from weekly_reel_queue), 'no re-render after manual publication';
 end $$;
+
+-- Install the Story schema and upgrade the existing Reel in this same disposable DB.
+create table workout_route_exports (id bigint primary key, revision uuid, activity_date date, status text, queue text, drive jsonb);
+create table workout_overlay_gallery (
+  id bigint primary key, revision uuid, start_date_local timestamp, distance_m numeric,
+  discipline text default 'bike', sport_type text default 'Ride'
+);
+create table strava_activities (id bigint primary key, start_date timestamptz, elapsed_time_s int);
+grant select on workout_route_exports, workout_overlay_gallery, strava_activities to service_role;
+\ir ../migrations/20261217090000_strava_story_drafts.sql
+\ir ../migrations/20261217093200_strava_story_orange.sql
+\ir ../migrations/20261217095000_strava_story_publish.sql
+\ir ../migrations/20261217161000_weekly_story_sequence.sql
+
+do $$ declare rel regclass; begin
+  foreach rel in array array['weekly_reel_stories'::regclass,'weekly_reel_story_sets'::regclass] loop
+    assert not has_table_privilege('anon',rel,'select');
+    assert not has_table_privilege('authenticated',rel,'select');
+    assert has_table_privilege('service_role',rel,'select');
+  end loop;
+  execute 'create or replace view weekly_reel_stories with (security_invoker=true) as ' ||
+    regexp_replace(pg_get_viewdef('weekly_reel_stories'), '[a-f0-9]{64}',
+      encode(sha256(convert_to('fixture-root','UTF8')), 'hex'));
+  execute 'create or replace view weekly_reel_queue with (security_invoker=true) as ' ||
+    replace(pg_get_viewdef('weekly_reel_queue'), 'now()', 'current_setting(''fixture.at'')::timestamptz');
+  update workout_week_exports set drive=jsonb_set(drive,'{files,S13_2026-03-23_2026-03-29_bilan_stack_white.webm}','"stack"')
+    where week_start='2026-03-23';
+  assert (select status='shared' from weekly_reel_reviews), 'legacy MP4s remain visible after upgrade';
+  delete from weekly_reel_drafts;
+end $$;
+
+-- IDs deliberately run backwards. Two workouts on Friday have just one suitable asset.
+insert into workout_overlay_gallery(id,revision,start_date_local) values
+  (50,gen_random_uuid(),'2026-03-23 00:15'),(40,gen_random_uuid(),'2026-03-25 12:45'),
+  (30,gen_random_uuid(),'2026-03-27 12:55'),(20,gen_random_uuid(),'2026-03-27 15:00'),
+  (10,gen_random_uuid(),'2026-03-29 23:05');
+insert into strava_activities
+  select id,start_date_local at time zone 'Europe/Paris',3600 from workout_overlay_gallery;
+insert into workout_route_exports
+  select id,revision,start_date_local::date,'exported',null,
+    jsonb_build_object('root','fixture-root','folder','day','stem',stem,'files',
+      jsonb_build_object(stem||'_stats_white.png','stats',stem||'_recap_orange.png','recap'))
+  from workout_overlay_gallery
+  cross join lateral (select 'S13_'||start_date_local::date||'_Cycling_'||id as stem) s;
+
+set local fixture.at='2026-03-30 00:00:00Z';
+set local role service_role;
+savepoint reconstruct;
+do $$ declare t timestamptz:=current_setting('fixture.at'); begin
+  assert not exists(select from weekly_reel_queue), 'unused footage alone never triggers a weekly Reel';
+  insert into weekly_reel_drafts(week_start,source_hash,stack_id,attempts,next_attempt_at)
+    select week_start,source_hash,stack_id,1,t from weekly_reel_weeks where week_number=13;
+  assert not exists(select from weekly_reel_stories), 'legacy footage reconstruction requires explicit opt-in';
+  update weekly_reel_drafts set reconstruct_stories=true;
+  assert (select array_agg(activity_id order by start_date_local)=array[50,40,30,10]::bigint[]
+          and bool_and(story_id is null and not reuse_file and overlay_id='recap') from weekly_reel_stories),
+    'one reconstruction per asset, matching the local day across DST';
+  assert (select cardinality(story_keys)=4 and not notice_only from weekly_reel_queue);
+  insert into strava_story_drafts(activity_id,asset_id,export_revision,status)
+    select 50,c.id,e.revision,'dismissed' from content_assets c join workout_route_exports e on e.id=50
+    where c.drive_file_id='monday';
+  assert not exists(select from weekly_reel_queue), 'never reconstruct a week with an existing dismissed Story';
+end $$;
+rollback to reconstruct;
+
+-- The shared Monday Story predates the 48-hour Story window. Its PNG was re-exported.
+insert into strava_story_drafts(activity_id,asset_id,export_revision,status,attempts,next_attempt_at)
+  select e.id,c.id,case when e.id=50 then gen_random_uuid() else e.revision end,fixture.status,1,
+    current_setting('fixture.at')::timestamptz+interval '1 minute'
+  from (values (50,'monday','shared'),(40,'midweek','dismissed'),(30,'alternate','rendering')) fixture(activity,asset,status)
+  join workout_route_exports e on e.id=fixture.activity
+  join content_assets c on c.drive_file_id=fixture.asset;
+do $$ declare t timestamptz:=current_setting('fixture.at'); begin
+  assert (select activity_id=50 and not reuse_file and story_id is not null and drive_file_id='monday'
+          from weekly_reel_stories), 'rebuild older shared Story on its pinned asset when the overlay changes';
+  assert not exists(select from weekly_reel_queue), 'wait for an in-flight Story';
+  update strava_story_drafts set next_attempt_at=t where status='rendering';
+  assert (select cardinality(story_keys)=1 and not notice_only from weekly_reel_queue),
+    'one Story suffices, skipped and expired incomplete Stories are excluded';
+  insert into weekly_reel_drafts(week_start,source_hash,stack_id,attempts,next_attempt_at,story_keys)
+    select week_start,source_hash,stack_id,1,t+interval '20 minutes',story_keys from weekly_reel_queue;
+  assert not exists(select from weekly_reel_queue), 'active render lease excludes duplicates';
+  update weekly_reel_drafts set next_attempt_at=t;
+  assert (select not notice_only from weekly_reel_queue), 'expired render can retry';
+  update weekly_reel_drafts set status='ready', duration_seconds=12, rendered_at=t, video_count=1,
+    asset_ids=array(select asset_id from weekly_reel_stories);
+  assert (select video_count=1 and photo_count=0 from weekly_reel_reviews), 'one Story plus recap is valid';
+  begin
+    update weekly_reel_drafts set story_keys='{}';
+    raise exception 'missing Story key accepted';
+  exception when check_violation then null;
+  end;
+  assert (select notice_only from weekly_reel_queue), 'notification retry must not render again';
+  update weekly_reel_drafts set notified_at=t;
+  assert not exists(select from weekly_reel_queue), 'notification receipt prevents duplicate delivery';
+
+  insert into strava_story_drafts(activity_id,asset_id,export_revision,status,attempts)
+    select 10,c.id,e.revision,'ready',1 from content_assets c join workout_route_exports e on e.id=10
+    where c.drive_file_id='sunday';
+  assert (select reuse_file from weekly_reel_stories where activity_id=10), 'reuse the current ready Story';
+  assert (select not notice_only and story_keys=array(
+    select story_key from weekly_reel_stories order by activity_id desc) and cardinality(story_keys)=2
+    from weekly_reel_queue), 'late Story refreshes the open Reel in workout order, skipping unapproved footage';
+  update weekly_reel_drafts set story_keys=(select story_keys from weekly_reel_queue), photo_count=1,
+    asset_ids=array(select asset_id from weekly_reel_stories order by start_date_local);
+  assert exists(select from weekly_reel_reviews) and not exists(select from weekly_reel_queue);
+  update strava_story_drafts set attempts=2 where activity_id=10;
+  assert not exists(select from weekly_reel_reviews) and (select not notice_only from weekly_reel_queue),
+    'replaced Story invalidates the video and requests a fresh render';
+  update strava_story_drafts set attempts=1,status='dismissed' where activity_id=10;
+  assert not exists(select from weekly_reel_reviews) and (select cardinality(story_keys)=1 from weekly_reel_queue),
+    'dismissal immediately hides a Reel containing that Story';
+  update strava_story_drafts set status='ready' where activity_id=10;
+end $$;
+reset role;
+
+do $$ begin
+  update workout_route_exports set queue='withdraw' where id=50;
+  assert not exists(select from weekly_reel_reviews) and (select cardinality(story_keys)=1 from weekly_reel_queue),
+    'withdrawn workout immediately invalidates the Reel, including a shared Story';
+  update workout_route_exports set queue=null where id=50;
+  update content_assets set hard_locked=true where drive_file_id='sunday';
+  assert not exists(select from weekly_reel_reviews), 'locked source blocks a reused Story too';
+  update content_assets set hard_locked=false where drive_file_id='sunday';
+  assert exists(select from weekly_reel_reviews);
+  update weekly_reel_drafts set reviewed_at=current_setting('fixture.at')::timestamptz;
+  update strava_story_drafts set status='ready' where activity_id=40;
+  assert not exists(select from weekly_reel_queue), 'new Stories cannot replace a reviewed Reel';
+  update workout_route_exports set queue='withdraw';
+  assert not exists(select from weekly_reel_reviews) and not exists(select from weekly_reel_queue),
+    'no Stories left means no draft or animation-only replacement';
+end $$;
 rollback;

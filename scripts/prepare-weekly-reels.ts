@@ -1,14 +1,14 @@
 import 'dotenv/config';
 import { pathToFileURL } from 'node:url';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { fetchDriveFileMedia, maxAnalysisFileBytes } from './lib/drive-media-download.js';
+import { fetchDriveFileMedia } from './lib/drive-media-download.js';
 import { getDriveClient } from './lib/google-drive-auth.js';
-import type { WeeklyExcerpt, WeeklyMedia } from './lib/weekly-reel-plan.js';
+import { renderStoryFromDrive, type StorySource } from './prepare-strava-stories.js';
 import { renderWeeklyReel, type WeeklyCut } from './lib/weekly-reel-render.js';
 import { sendPushover } from './notify-ingest.js';
 
 export type WeeklyJob = {
-  week_start: string; week_end: string; week_number: number; source_hash: string;
+  story_keys: string[]; week_start: string; week_end: string; week_number: number; source_hash: string;
   parent_id: string; folder_id: string; filename: string; stack_id: string;
   id: string | null; attempts: number | null; status: 'rendering' | 'ready' | null; notice_only: boolean;
 };
@@ -16,7 +16,20 @@ export type WeeklyJob = {
 const drafts = 'weekly_reel_drafts';
 const afterMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
-async function composeFromDrive(job: WeeklyJob, media: WeeklyMedia[], clips: WeeklyExcerpt[]) {
+export type WeeklyStory = StorySource & {
+  story_id: string | null; story_key: string; reuse_file: boolean; checksum: string | null;
+  start_date_local: string; activity_id: number;
+};
+
+export async function savedStory(db: SupabaseClient, story: WeeklyStory) {
+  if (!story.story_id || !story.reuse_file) throw new Error('Missing current Story');
+  const ext = story.media_type === 'video' ? '.mp4' : '.jpg';
+  const { data, error } = await db.storage.from('strava-stories').download(story.story_id + ext);
+  if (error || !data.size) throw new Error('Story unavailable');
+  return Buffer.from(await data.arrayBuffer());
+}
+
+async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, stories: WeeklyStory[]) {
   const drive = await getDriveClient();
   const metadata = async (fileId: string) => (await drive.files.get({
     fileId, supportsAllDrives: true, fields: 'name,mimeType,parents,trashed,md5Checksum',
@@ -26,12 +39,15 @@ async function composeFromDrive(job: WeeklyJob, media: WeeklyMedia[], clips: Wee
       !stack.parents?.includes(job.folder_id) || stack.name !== job.filename ||
       stack.mimeType !== 'video/webm') throw new Error('Missing weekly export');
   const bytes = await fetchDriveFileMedia(drive, job.stack_id, 20 * 1024 * 1024);
-  return renderWeeklyReel(bytes, media, clips, async asset => {
+  return renderWeeklyReel(bytes, stories, async asset => {
+    if (asset.reuse_file) return savedStory(db, asset);
+    // Refresh changed graphics or reconstruct a pre-Studio week in memory.
+    // Never create a Story record or touch the original Story media here.
     const source = await metadata(asset.drive_file_id);
     if (source.trashed || (asset.checksum && source.md5Checksum !== asset.checksum)) {
       throw new Error('Source changed');
     }
-    return fetchDriveFileMedia(drive, asset.drive_file_id, maxAnalysisFileBytes());
+    return renderStoryFromDrive(drive, asset);
   });
 }
 
@@ -52,35 +68,29 @@ async function claim(db: SupabaseClient, row: WeeklyJob) {
   return data && { id: data.id as string, attempt };
 }
 
-async function sources(db: SupabaseClient, week: string) {
-  const { data, error } = await db.from('weekly_reel_sources').select('*')
-    .eq('week_start', week).eq('selectable', true)
-    .order('quality_score', { ascending: false, nullsFirst: false }).order('id').limit(80);
+async function storiesFor(db: SupabaseClient, job: WeeklyJob) {
+  const { data, error } = await db.from('weekly_reel_stories').select('*')
+    .eq('week_start', job.week_start).order('start_date_local').order('activity_id');
   if (error) throw error;
-  const media = data as WeeklyMedia[];
-  const videos = media.filter(m => m.media_type === 'video').map(m => m.id);
-  if (!videos.length) return { media, clips: [] };
-  const clips = await db.from('content_clips').select('content_asset_id,start_sec,end_sec,visual_summary')
-    .eq('status', 'ready').in('content_asset_id', videos).order('start_sec');
-  if (clips.error) throw clips.error;
-  return { media, clips: clips.data as WeeklyExcerpt[] };
+  const stories = data as WeeklyStory[];
+  return stories.length > 0 && stories.length === job.story_keys.length &&
+    stories.every((s, i) => s.story_key === job.story_keys[i]) ? stories : null;
 }
 
-async function stillEligible(db: SupabaseClient, job: WeeklyJob, media: WeeklyMedia[], ids: string[]) {
+async function stillEligible(db: SupabaseClient, job: WeeklyJob) {
   const [week, current] = await Promise.all([
     db.from('weekly_reel_weeks').select('week_start').eq('week_start', job.week_start)
       .eq('source_hash', job.source_hash).eq('stack_id', job.stack_id).maybeSingle(),
-    db.from('weekly_reel_sources').select('id,drive_file_id,checksum')
-      .eq('week_start', job.week_start).eq('selectable', true).in('id', ids),
+    storiesFor(db, job),
   ]);
-  if (week.error || current.error) throw week.error || current.error;
-  return week.data && current.data.length === ids.length && current.data.every(m =>
-    media.some(a => a.id === m.id && a.drive_file_id === m.drive_file_id && a.checksum === m.checksum));
+  if (week.error) throw week.error;
+  return !!week.data && !!current;
 }
 
 export async function prepareWeeklyReel(
   db: SupabaseClient,
-  compose: (job: WeeklyJob, media: WeeklyMedia[], clips: WeeklyExcerpt[]) => Promise<WeeklyCut> = composeFromDrive,
+  compose: (job: WeeklyJob, stories: WeeklyStory[]) => Promise<WeeklyCut> =
+    (job, stories) => composeFromDrive(db, job, stories),
   notify: typeof sendPushover = sendPushover,
 ) {
   const result = { rendered: 0, notified: 0, failed: 0 };
@@ -96,11 +106,15 @@ export async function prepareWeeklyReel(
     const { id, attempt } = lease;
     if (!job.notice_only) {
       step = 'select';
-      const { media, clips } = await sources(db, job.week_start);
+      const stories = await storiesFor(db, job);
+      if (!stories) return result;
       step = 'compose';
-      const cut = await compose(job, media, clips);
+      const cut = await compose(job, stories);
       step = 'recheck';
-      if (!await stillEligible(db, job, media, cut.assetIds)) return result;
+      if (cut.assetIds.length !== stories.length || cut.assetIds.some((id, i) => id !== stories[i].asset_id)) {
+        throw new Error('Incomplete Story sequence');
+      }
+      if (!await stillEligible(db, job)) return result;
       step = 'upload';
       const bucket = db.storage.from('weekly-reels');
       const path = id + '-' + attempt + '.mp4';
@@ -110,7 +124,7 @@ export async function prepareWeeklyReel(
       if (upload.error) throw upload.error;
       step = 'save';
       const saved = await db.from(drafts).update({
-        status: 'ready', asset_ids: cut.assetIds, rendered_at: afterMinutes(0),
+        status: 'ready', asset_ids: cut.assetIds, story_keys: job.story_keys, rendered_at: afterMinutes(0),
         video_count: cut.videoCount, photo_count: cut.photoCount,
         duration_seconds: Math.round(cut.seconds * 100) / 100, next_attempt_at: afterMinutes(15),
       }).eq('id', id).eq('status', 'rendering').eq('attempts', attempt).select('id').maybeSingle();
@@ -133,11 +147,11 @@ export async function prepareWeeklyReel(
     if (!review.data || !pending.data) return result;
     step = 'pushover';
     const { video_count, photo_count, duration_seconds } = review.data;
-    const label = (n: number, kind: string) => n + ' ' + kind + (n === 1 ? '' : 's');
+    const count = video_count + photo_count;
     const sent = await notify({
       title: 'France94 · Weekly Reel ready', weeklyReelId: id,
       message: 'S' + job.week_number + ' · ' + Math.round(duration_seconds) + 's · ' +
-        label(video_count, 'video') + ' · ' + label(photo_count, 'photo') + '\nReview your private draft in Studio.',
+        count + (count === 1 ? ' Story' : ' Stories') + ' + weekly recap' + '\nReview your private draft in Studio.',
     });
     if (sent !== 'sent') throw new Error('Delivery failed');
     step = 'receipt';

@@ -16,3 +16,4 @@ logs/backfill-nohup.out
 !supabase/tests/strava_story_drafts.sql
 !supabase/migrations/20261217151500_weekly_reels.sql
 !supabase/tests/weekly_reels.sql
+!supabase/migrations/20261217161000_weekly_story_sequence.sql

@@ -16,11 +16,13 @@ function range(item: WeeklyReel) {
 
 function summary(item: WeeklyReel) {
   const seconds = Math.round(item.duration_seconds);
-  return [
+  const count = item.video_count + item.photo_count;
+  const breakdown = [
     item.video_count && `${item.video_count} video${item.video_count === 1 ? '' : 's'}`,
     item.photo_count && `${item.photo_count} photo${item.photo_count === 1 ? '' : 's'}`,
-    Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'),
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(', ');
+  const duration = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+  return `${count} ${count === 1 ? 'Story' : 'Stories'} (${breakdown}) · ${duration}`;
 }
 
 function Weeks({ items }: { items: WeeklyReel[] }) {
@@ -34,7 +36,7 @@ function Weeks({ items }: { items: WeeklyReel[] }) {
       </div>
       {!ready.length && (
         <p className="rounded-xl border border-[var(--border)] p-5 text-sm text-[var(--muted)]">
-          No Reels waiting. New drafts appear after the weekly Strava recap and matching footage are ready.
+          No Reels waiting. Studio needs the week’s Stories and animated Strava recap to create a draft.
         </p>
       )}
       {[ready, history].map((group, index) => group.length > 0 && (
@@ -162,7 +164,9 @@ function Review({ draft }: { draft: WeeklyReel }) {
         {shareFailed && <p role="alert" className="mt-2 text-sm text-[var(--warn)]">Sharing failed. Download the MP4 instead.</p>}
         {item.status === 'ready' && (
           <p className="mt-3 text-sm text-[var(--muted)]">
-            The MP4 includes an instrumental track. Open it in Instagram Reels to add your caption and post when ready.
+            Stories play in chronological order, followed by the animated recap.{' '}
+            {item.video_count > 0 && 'Videos keep their original sound where available. '}
+            Add music in Instagram before posting.
           </p>
         )}
         <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
