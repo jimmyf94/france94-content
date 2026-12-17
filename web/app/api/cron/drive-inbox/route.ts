@@ -38,7 +38,7 @@ export async function POST(request: Request) {
     }
   }
 
-  const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at') => db.from('drive_inbox_poll')
+  const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at' | 'weekly_reels_dispatched_at') => db.from('drive_inbox_poll')
     .update({ [key]: new Date(now).toISOString() }).eq('request_id', poll.request_id);
   const dispatch = (inputs: Record<string, string>) =>
     dispatchGithubWorkflow('auto-ingest.yml', inputs).catch(() => null);
@@ -68,6 +68,19 @@ export async function POST(request: Request) {
         if (!job?.ok) return failed('Could not dispatch Story preparation');
         if ((await record('stories_dispatched_at')).error) return failed('Could not save Story dispatch time');
         return Response.json({ result: 'stories' }, { status: 202 });
+      }
+    }
+    // The database selects just the latest Sunday after 19:10 Europe/Paris
+    // and waits for a complete Stack export and eligible media from that week.
+    const lastWeekly = Date.parse(poll.weekly_reels_dispatched_at);
+    if ('weekly_reels_dispatched_at' in poll && (!lastWeekly || now - lastWeekly >= 15 * 60_000)) {
+      const due = await db.from('weekly_reel_queue').select('week_start').limit(1);
+      if (due.error) return failed('Could not check weekly Reels');
+      if (due.data?.length) {
+        const job = await dispatchGithubWorkflow('weekly-reels.yml').catch(() => null);
+        if (!job?.ok) return failed('Could not dispatch weekly Reel');
+        if ((await record('weekly_reels_dispatched_at')).error) return failed('Could not save weekly Reel dispatch time');
+        return Response.json({ result: 'weekly_reel' }, { status: 202 });
       }
     }
     return Response.json({ result: trigger });

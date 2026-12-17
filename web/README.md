@@ -137,3 +137,13 @@ Re-run until the script reports nothing to process; use `--retry-failed` to retr
 - Drive thumbnail URLs may expire or return 403; images then retry via the proxy URL.
 - Safari/mobile can be stricter about video ranges and codecs; Drive `webViewLink` remains the reliable fallback.
 - Access is limited to emails in `ALLOWED_EMAILS`; API routes still use the service role for data (not per-user RLS).
+
+## Weekly Reels
+
+Studio checks the latest completed training week from Sunday at 19:10 Europe/Paris. The five-minute inbox poll gives imports and Stories priority. A delayed Stack export or late footage can qualify until the following Sunday at 19:10. Turning off Auto-ingest pauses scheduled checks.
+
+The worker requires a completed white Stack WebM in the configured weekly Drive folder and at least three distinct eligible media files captured during that Monday–Sunday week. It uses processed Studio assets and scene timestamps to cut the montage, then plays the full animation over one continuous shot or a gently moving still. Video exports are vertical 1080 × 1920 MP4s at 30 fps. A generated instrumental replaces camera audio.
+
+Open **Weekly Reels** or the Pushover link to review the private MP4. Download or share the file and finish posting in Instagram yourself. Marking it shared only updates the review status. The worker has no Instagram credentials.
+
+Apply `supabase/migrations/20261217151500_weekly_reels.sql` after the inbox and workout week export tables. Deploy Studio and `.github/workflows/weekly-reels.yml` to the same branch. The workflow reuses the ingest Google, Supabase and Pushover secrets. To check for pending work, query `select week_start, status, attempts, notice_only from public.weekly_reel_queue`. Running `npm run prepare:weekly-reels` consumes a pending week and sends a real review notification. Retries reuse the existing draft and skip rendering when only notification delivery is pending.

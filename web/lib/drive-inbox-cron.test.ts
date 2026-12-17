@@ -7,7 +7,7 @@ import { POST } from '../app/api/cron/drive-inbox/route.js';
 function setup(t: TestContext, options: {
   photo?: boolean; githubError?: boolean; driveError?: boolean; alerted?: boolean;
   dispatched?: boolean; started?: boolean; expired?: boolean;
-  stories?: boolean; storyDispatched?: boolean;
+  stories?: boolean; storyDispatched?: boolean; weekly?: boolean; weeklyDispatched?: boolean;
 } = {}) {
   Object.assign(process.env, {
     GOOGLE_OAUTH_CLIENT_SECRETS_JSON: JSON.stringify({ installed: { client_id: 'test', client_secret: 'test' } }),
@@ -40,6 +40,7 @@ function setup(t: TestContext, options: {
         claimed = true;
         return Response.json([{request_id: 7, dispatched_at: options.dispatched ? recent : null,
           alerted_at: options.alerted ? recent : null,
+          ...(options.weekly !== undefined ? { weekly_reels_dispatched_at: options.weeklyDispatched ? recent : null } : {}),
           stories_dispatched_at: options.storyDispatched ? recent : null}]);
       }
       assert.equal(searchParams.get('request_id'), 'eq.7');
@@ -59,6 +60,15 @@ function setup(t: TestContext, options: {
       return Response.json({ files: options.photo ? [{id:'photo', mimeType:'image/jpeg'}] : [] });
     }
     if (pathname === '/rest/v1/content_assets') return Response.json([]);
+    if (pathname === '/rest/v1/weekly_reel_queue') {
+      calls.push('weekly');
+      return Response.json(options.weekly ? [{ week_start: '2026-12-07' }] : []);
+    }
+    if (pathname === '/repos/example/content/actions/workflows/weekly-reels.yml/dispatches') {
+      assert.deepEqual(JSON.parse(String(init.body)), { ref: 'main' });
+      calls.push('compose');
+      return new Response(null, {status: options.githubError ? 403 : 204});
+    }
     if (pathname === '/rest/v1/strava_story_matches') {
       assert.equal(searchParams.get('due'), 'eq.true');
       assert.equal(searchParams.get('limit'), '1');
@@ -153,3 +163,16 @@ test('only an explicit ticketed account check reads Instagram and it cannot publ
   assert.equal((await post(undefined, 'story-account')).status, 401);
   assert.deepEqual(calls, ['/v25.0/12345', '/v25.0/12345/content_publishing_limit']);
 });
+
+test('only a due weekly export starts the private Reel worker, after imports and Story checks', async t => {
+  const { calls, post } = setup(t, { weekly: true });
+  assert.equal((await post()).status, 202);
+  assert.deepEqual(calls, ['settings','drive','stories','weekly','compose','weekly_reels_dispatched_at']);
+});
+for (const options of [{weekly:false}, {weekly:true, weeklyDispatched:true}, {weekly:true, photo:true}]) {
+  test('weekly Reel dispatch waits for matching assets and a free queue ' + JSON.stringify(options), async t => {
+    const { calls, post } = setup(t, options);
+    await post();
+    assert.ok(!calls.includes('compose'));
+  });
+}

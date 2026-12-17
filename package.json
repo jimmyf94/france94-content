@@ -13,6 +13,7 @@
     "prepare:publishing": "tsx scripts/prepare-publishing-jobs.ts",
     "publish:scheduled": "tsx scripts/publish-scheduled-jobs.ts",
     "render:reels": "tsx scripts/render-reel-jobs.ts",
+    "prepare:weekly-reels": "tsx scripts/prepare-weekly-reels.ts",
     "prepare:stories": "tsx scripts/prepare-strava-stories.ts",
     "auto:ingest-tick": "tsx scripts/run-auto-ingest-tick.ts",
     "geocode:assets": "tsx scripts/reverse-geocode-assets.ts",

@@ -14,3 +14,5 @@ logs/backfill-nohup.out
 !supabase/migrations/20261217093200_strava_story_orange.sql
 !supabase/migrations/20261217095000_strava_story_publish.sql
 !supabase/tests/strava_story_drafts.sql
+!supabase/migrations/20261217151500_weekly_reels.sql
+!supabase/tests/weekly_reels.sql

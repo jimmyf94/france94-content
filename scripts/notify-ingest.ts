@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 type Notice = {
   title: string; message: string; driveUrl?: string; driveLabel?: string; html?: boolean;
   storyId?: string;
+  weeklyReelId?: string;
 };
 type Counts = {
   ingested: number;
@@ -133,7 +134,10 @@ export async function sendPushover(notice: Notice, env = process.env): Promise<'
   try {
     const body = new URLSearchParams({ token, user, title: notice.title, message: notice.message });
     if (notice.html) body.set('html', '1');
-    if (notice.storyId) {
+    if (notice.weeklyReelId) {
+      body.set('url', 'https://content.france94.fr/content/weekly-reels/' + encodeURIComponent(notice.weeklyReelId));
+      body.set('url_title', 'Review Reel in Studio');
+    } else if (notice.storyId) {
       body.set('url', 'https://content.france94.fr/content/stories/' + encodeURIComponent(notice.storyId));
       body.set('url_title', 'Review Story in Studio');
     } else if (notice.driveUrl) {
