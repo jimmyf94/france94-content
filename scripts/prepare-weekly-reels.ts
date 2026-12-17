@@ -1,53 +1,57 @@
 import 'dotenv/config';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { fetchDriveFileMedia } from './lib/drive-media-download.js';
+import { fetchDriveFileMedia, maxAnalysisFileBytes } from './lib/drive-media-download.js';
 import { getDriveClient } from './lib/google-drive-auth.js';
-import { renderStoryFromDrive, type StorySource } from './prepare-strava-stories.js';
+import type { WeeklyVideo, WeeklyClip } from './lib/weekly-reel-plan.js';
 import { renderWeeklyReel, type WeeklyCut } from './lib/weekly-reel-render.js';
 import { sendPushover } from './notify-ingest.js';
 
 export type WeeklyJob = {
-  story_keys: string[]; week_start: string; week_end: string; week_number: number; source_hash: string;
-  parent_id: string; folder_id: string; filename: string; stack_id: string;
+  video_keys: string[]; week_start: string; week_end: string; week_number: number; source_hash: string;
+  parent_id: string; folder_id: string; filename: string; recap_id: string;
   id: string | null; attempts: number | null; status: 'rendering' | 'ready' | null; notice_only: boolean;
 };
 
 const drafts = 'weekly_reel_drafts';
 const afterMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
-export type WeeklyStory = StorySource & {
-  story_id: string | null; story_key: string; reuse_file: boolean; checksum: string | null;
-  start_date_local: string; activity_id: number;
-};
+// Mixkit Stock Music Free License. Keep the master in the owner's private Drive.
+// Pin the recording so edits or replacements cannot silently break the beat grid.
+const track = 'France94 Studio - Trap Electro Vibes - Mixkit 126.mp3';
+const trackHash = '7c82480484f0e689bf7a3ef98c4eeef7e7502ef8bc3684363f2433a9b1c2e916';
 
-export async function savedStory(db: SupabaseClient, story: WeeklyStory) {
-  if (!story.story_id || !story.reuse_file) throw new Error('Missing current Story');
-  const ext = story.media_type === 'video' ? '.mp4' : '.jpg';
-  const { data, error } = await db.storage.from('strava-stories').download(story.story_id + ext);
-  if (error || !data.size) throw new Error('Story unavailable');
-  return Buffer.from(await data.arrayBuffer());
+async function soundtrack(drive: Awaited<ReturnType<typeof getDriveClient>>) {
+  const { data } = await drive.files.list({
+    q: "trashed=false and name='" + track + "'", fields: 'files(id,size,md5Checksum)', pageSize: 10,
+  });
+  const master = data.files?.find(f => f.md5Checksum === '5052d5cb830e304ea6ec704274d309c0');
+  if (!master?.id) throw new Error('Missing weekly music');
+  const bytes = await fetchDriveFileMedia(drive, master.id, 5 * 1024 * 1024);
+  if (createHash('sha256').update(bytes).digest('hex') !== trackHash) throw new Error('Changed track');
+  return bytes;
 }
 
-async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, stories: WeeklyStory[]) {
+async function composeFromDrive(job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) {
   const drive = await getDriveClient();
   const metadata = async (fileId: string) => (await drive.files.get({
     fileId, supportsAllDrives: true, fields: 'name,mimeType,parents,trashed,md5Checksum',
   })).data;
-  const [folder, stack] = await Promise.all([metadata(job.folder_id), metadata(job.stack_id)]);
-  if (folder.trashed || !folder.parents?.includes(job.parent_id) || stack.trashed ||
-      !stack.parents?.includes(job.folder_id) || stack.name !== job.filename ||
-      stack.mimeType !== 'video/webm') throw new Error('Missing weekly export');
-  const bytes = await fetchDriveFileMedia(drive, job.stack_id, 20 * 1024 * 1024);
-  return renderWeeklyReel(bytes, stories, async asset => {
-    if (asset.reuse_file) return savedStory(db, asset);
-    // Refresh changed graphics or reconstruct a pre-Studio week in memory.
-    // Never create a Story record or touch the original Story media here.
-    const source = await metadata(asset.drive_file_id);
-    if (source.trashed || (asset.checksum && source.md5Checksum !== asset.checksum)) {
-      throw new Error('Source changed');
-    }
-    return renderStoryFromDrive(drive, asset);
+  const [folder, animation] = await Promise.all([metadata(job.folder_id), metadata(job.recap_id)]);
+  if (folder.trashed || !folder.parents?.includes(job.parent_id) || animation.trashed ||
+      !animation.parents?.includes(job.folder_id) || animation.name !== job.filename ||
+      !job.filename.endsWith('_bilan_animation_white.webm') || animation.mimeType !== 'video/webm') {
+    throw new Error('Missing Classic export');
+  }
+  const [recap, music] = await Promise.all([
+    fetchDriveFileMedia(drive, job.recap_id, 20 * 1024 * 1024), soundtrack(drive),
+  ]);
+  return renderWeeklyReel(recap, music, videos, clips, async video => {
+    const source = await metadata(video.drive_file_id);
+    if (source.trashed || !source.mimeType?.startsWith('video/') ||
+        (video.checksum && source.md5Checksum !== video.checksum)) throw new Error('Source changed');
+    return fetchDriveFileMedia(drive, video.drive_file_id, maxAnalysisFileBytes());
   });
 }
 
@@ -56,7 +60,7 @@ async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, stories: Wee
 async function claim(db: SupabaseClient, row: WeeklyJob) {
   const attempt = (row.attempts ?? 0) + (row.notice_only ? 0 : 1);
   const next_attempt_at = afterMinutes(row.notice_only ? 25 : Math.min(360, 25 * 2 ** (attempt - 1)));
-  const revision = { attempts: attempt, source_hash: row.source_hash, stack_id: row.stack_id, next_attempt_at };
+  const revision = { attempts: attempt, source_hash: row.source_hash, recap_id: row.recap_id, next_attempt_at };
   const query = row.id ?
     db.from(drafts).update(row.notice_only ? { next_attempt_at } : { ...revision, status: 'rendering' })
       .eq('id', row.id).eq('status', row.status!).eq('attempts', row.attempts!)
@@ -68,20 +72,20 @@ async function claim(db: SupabaseClient, row: WeeklyJob) {
   return data && { id: data.id as string, attempt };
 }
 
-async function storiesFor(db: SupabaseClient, job: WeeklyJob) {
-  const { data, error } = await db.from('weekly_reel_stories').select('*')
-    .eq('week_start', job.week_start).order('start_date_local').order('activity_id');
+async function videosFor(db: SupabaseClient, job: WeeklyJob) {
+  const { data, error } = await db.from('weekly_reel_videos').select('*')
+    .eq('week_start', job.week_start).order('id');
   if (error) throw error;
-  const stories = data as WeeklyStory[];
-  return stories.length > 0 && stories.length === job.story_keys.length &&
-    stories.every((s, i) => s.story_key === job.story_keys[i]) ? stories : null;
+  const videos = data as WeeklyVideo[];
+  return videos.length > 0 && videos.length === job.video_keys.length &&
+    videos.every((v, i) => v.media_type === 'video' && v.video_key === job.video_keys[i]) ? videos : null;
 }
 
 async function stillEligible(db: SupabaseClient, job: WeeklyJob) {
   const [week, current] = await Promise.all([
-    db.from('weekly_reel_weeks').select('week_start').eq('week_start', job.week_start)
-      .eq('source_hash', job.source_hash).eq('stack_id', job.stack_id).maybeSingle(),
-    storiesFor(db, job),
+    db.from('weekly_reel_animations').select('week_start').eq('week_start', job.week_start)
+      .eq('source_hash', job.source_hash).eq('recap_id', job.recap_id).maybeSingle(),
+    videosFor(db, job),
   ]);
   if (week.error) throw week.error;
   return !!week.data && !!current;
@@ -89,8 +93,7 @@ async function stillEligible(db: SupabaseClient, job: WeeklyJob) {
 
 export async function prepareWeeklyReel(
   db: SupabaseClient,
-  compose: (job: WeeklyJob, stories: WeeklyStory[]) => Promise<WeeklyCut> =
-    (job, stories) => composeFromDrive(db, job, stories),
+  compose: (job: WeeklyJob, videos: WeeklyVideo[], clips: WeeklyClip[]) => Promise<WeeklyCut> = composeFromDrive,
   notify: typeof sendPushover = sendPushover,
 ) {
   const result = { rendered: 0, notified: 0, failed: 0 };
@@ -106,13 +109,18 @@ export async function prepareWeeklyReel(
     const { id, attempt } = lease;
     if (!job.notice_only) {
       step = 'select';
-      const stories = await storiesFor(db, job);
-      if (!stories) return result;
+      const videos = await videosFor(db, job);
+      if (!videos) return result;
+      const ids = new Set(videos.map(v => v.id));
+      const clips = await db.from('content_clips').select('content_asset_id,start_sec,end_sec,visual_summary')
+        .eq('status', 'ready').in('content_asset_id', [...ids]).order('start_sec');
+      if (clips.error) throw clips.error;
       step = 'compose';
-      const cut = await compose(job, stories);
+      const cut = await compose(job, videos, clips.data as WeeklyClip[]);
       step = 'recheck';
-      if (cut.assetIds.length !== stories.length || cut.assetIds.some((id, i) => id !== stories[i].asset_id)) {
-        throw new Error('Incomplete Story sequence');
+      if (cut.photoCount !== 0 || !cut.videoCount || cut.videoCount !== cut.assetIds.length ||
+          new Set(cut.assetIds).size !== cut.videoCount || cut.assetIds.some(asset => !ids.has(asset))) {
+        throw new Error('Invalid video selection');
       }
       if (!await stillEligible(db, job)) return result;
       step = 'upload';
@@ -124,7 +132,8 @@ export async function prepareWeeklyReel(
       if (upload.error) throw upload.error;
       step = 'save';
       const saved = await db.from(drafts).update({
-        status: 'ready', asset_ids: cut.assetIds, story_keys: job.story_keys, rendered_at: afterMinutes(0),
+        status: 'ready', asset_ids: cut.assetIds, video_keys: job.video_keys,
+        story_keys: null, reconstruct_stories: false, rendered_at: afterMinutes(0),
         video_count: cut.videoCount, photo_count: cut.photoCount,
         duration_seconds: Math.round(cut.seconds * 100) / 100, next_attempt_at: afterMinutes(15),
       }).eq('id', id).eq('status', 'rendering').eq('attempts', attempt).select('id').maybeSingle();
@@ -146,12 +155,11 @@ export async function prepareWeeklyReel(
     if (review.error || pending.error) throw review.error || pending.error;
     if (!review.data || !pending.data) return result;
     step = 'pushover';
-    const { video_count, photo_count, duration_seconds } = review.data;
-    const count = video_count + photo_count;
+    const { video_count, duration_seconds } = review.data;
     const sent = await notify({
       title: 'France94 · Weekly Reel ready', weeklyReelId: id,
       message: 'S' + job.week_number + ' · ' + Math.round(duration_seconds) + 's · ' +
-        count + (count === 1 ? ' Story' : ' Stories') + ' + weekly recap' + '\nReview your private draft in Studio.',
+        video_count + (video_count === 1 ? ' video' : ' videos') + ' · Classic + music' + '\nReview your private draft in Studio.',
     });
     if (sent !== 'sent') throw new Error('Delivery failed');
     step = 'receipt';

@@ -16,13 +16,15 @@ function range(item: WeeklyReel) {
 
 function summary(item: WeeklyReel) {
   const seconds = Math.round(item.duration_seconds);
-  const count = item.video_count + item.photo_count;
-  const breakdown = [
-    item.video_count && `${item.video_count} video${item.video_count === 1 ? '' : 's'}`,
-    item.photo_count && `${item.photo_count} photo${item.photo_count === 1 ? '' : 's'}`,
-  ].filter(Boolean).join(', ');
   const duration = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
-  return `${count} ${count === 1 ? 'Story' : 'Stories'} (${breakdown}) · ${duration}`;
+  if (!item.photo_count) {
+    return `${item.video_count} source video${item.video_count === 1 ? '' : 's'} · ${duration}`;
+  }
+  const sources = [
+    item.video_count && `${item.video_count} video${item.video_count === 1 ? '' : 's'}`,
+    `${item.photo_count} photo${item.photo_count === 1 ? '' : 's'}`,
+  ].filter(Boolean).join(', ');
+  return `${sources} · ${duration}`;
 }
 
 function Weeks({ items }: { items: WeeklyReel[] }) {
@@ -34,9 +36,14 @@ function Weeks({ items }: { items: WeeklyReel[] }) {
         <h1 className="text-xl font-semibold">Weekly Reels</h1>
         <span className="text-sm text-[var(--muted)]">{ready.length} to review</span>
       </div>
-      {!ready.length && (
+      {ready.length ? (
+        <p className="mb-2 text-sm text-[var(--muted)]">
+          New Reels use only original video clips recorded that week. Studio cuts them to music,
+          mutes camera audio and layers the full white Classic recap over the footage.
+        </p>
+      ) : (
         <p className="rounded-xl border border-[var(--border)] p-5 text-sm text-[var(--muted)]">
-          No Reels waiting. Studio needs the week’s Stories and animated Strava recap to create a draft.
+          No Reels waiting. Studio needs eligible videos recorded that week and the white Classic recap animation.
         </p>
       )}
       {[ready, history].map((group, index) => group.length > 0 && (
@@ -164,9 +171,10 @@ function Review({ draft }: { draft: WeeklyReel }) {
         {shareFailed && <p role="alert" className="mt-2 text-sm text-[var(--warn)]">Sharing failed. Download the MP4 instead.</p>}
         {item.status === 'ready' && (
           <p className="mt-3 text-sm text-[var(--muted)]">
-            Stories play in chronological order, followed by the animated recap.{' '}
-            {item.video_count > 0 && 'Videos keep their original sound where available. '}
-            Add music in Instagram before posting.
+            {item.photo_count > 0
+              ? 'Preview the edit and sound.'
+              : 'Check that the recap stays readable over the footage and the cuts match the beat.'}{' '}
+            Open the MP4 in Instagram to post when ready.
           </p>
         )}
         <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3">

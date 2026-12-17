@@ -7,92 +7,111 @@ import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
 import sharp from 'sharp';
 import { probeVideo, withTempDir } from './video-preprocess.js';
+import { videoPlan, type WeeklyVideo } from './weekly-reel-plan.js';
 import { renderWeeklyReel } from './weekly-reel-render.js';
 
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const ffmpeg = (...args: string[]) => promisify(execFile)(bin, ['-loglevel', 'error', ...args], { encoding: 'buffer' });
 
-async function stackFixture(dir: string) {
-  // Three frames, with uneven spacing like the production variable-rate Stack.
+async function classicFixture(dir: string) {
+  // Three frames, with uneven spacing like the production variable-rate Classic.
   for (const [i, width] of [180, 600, 600].entries()) {
     await sharp(Buffer.from(`<svg width="1080" height="1920" xmlns="http://www.w3.org/2000/svg">
       <rect width="${width}" height="160" fill="white"/></svg>`)).png().toFile(join(dir, i + '.png'));
   }
-  const path = join(dir, 'stack.webm');
+  const path = join(dir, 'classic.webm');
   await ffmpeg('-framerate', '20', '-i', join(dir, '%d.png'),
-    '-vf', "setpts='if(eq(N,0),0,if(eq(N,1),10,29))'", '-vsync', 'vfr', '-c:v', 'libvpx-vp9',
+    '-vf', "setpts='if(eq(N,0),0,if(eq(N,1),20,271))'", '-vsync', 'vfr', '-c:v', 'libvpx-vp9',
     '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-deadline', 'realtime', '-cpu-used', '8', path);
   return readFile(path);
 }
 
-test('replays complete Stories in order, preserves natural audio, then holds the white Stack on navy', async () => {
-  await withTempDir('reel-check-', async dir => {
-    const stack = await stackFixture(dir);
-    const photo = await sharp(Buffer.from(`<svg width="1080" height="1920" xmlns="http://www.w3.org/2000/svg">
-      <rect width="1080" height="1920" fill="#00ff00"/><rect width="56" height="1920" fill="yellow"/></svg>`))
-      .jpeg().toBuffer();
-    const raw = join(dir, 'video.mp4');
-    const rotated = join(dir, 'rotated.mp4');
-    const silent = join(dir, 'silent.mp4');
-    await ffmpeg('-f', 'lavfi', '-i', 'color=red:s=1920x1080:r=30:d=1',
-      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-c:v', 'libx264', '-c:a', 'aac', raw);
-    await ffmpeg('-display_rotation', '-90', '-i', raw, '-metadata', 'location=+48.86+002.35/', '-c', 'copy', rotated);
-    await ffmpeg('-f', 'lavfi', '-i', 'color=blue:s=1080x1920:r=30:d=0.5', '-c:v', 'libx264', silent);
-    const stories = [
-      { asset_id: 'photo', media_type: 'image' as const, bytes: photo },
-      { asset_id: 'video', media_type: 'video' as const, bytes: await readFile(rotated) },
-      { asset_id: 'silent', media_type: 'video' as const, bytes: await readFile(silent) },
-    ];
-    const reel = await renderWeeklyReel(stack, stories, async s => s.bytes);
-    assert.deepEqual(reel.assetIds, ['photo', 'video', 'silent']);
-    assert.deepEqual([reel.seconds, reel.videoCount, reel.photoCount], [5.5, 2, 1]);
-    const path = join(dir, 'out.mp4');
-    await writeFile(path, reel.mp4);
-    const probe = await probeVideo(path);
-    assert.deepEqual([probe.width, probe.height, probe.hasAudio, probe.latitude], [1080, 1920, true, null]);
-    const [video, audio] = probe.raw.streams as Record<string, unknown>[];
-    assert.equal(video.avg_frame_rate, '30/1');
-    assert.equal(Number(video.nb_frames), 165);
-    assert.ok(Math.abs(Number(audio.duration) - reel.seconds) < .03);
-
-    // Check both sides of each cut and the last frame of the animation.
-    const { stdout } = await ffmpeg('-i', path, '-vf', 'crop=1080:2:0:80,scale=108:2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
-    function expect(frame: number, x: number, rgb: number[]) {
-      const start = frame * 108 * 2 * 3 + x * 3;
-      const pixel = [...stdout.subarray(start, start + 3)];
-      assert.ok(rgb.every((value, i) => Math.abs(value - pixel[i]) < 10), `frame ${frame} x${x} got [${pixel}]`);
-    }
-    for (const frame of [0, 74]) {
-      expect(frame, 2, [255, 255, 0]);
-      expect(frame, 42, [0, 255, 0]);
-    }
-    for (const frame of [75, 104]) expect(frame, 42, [255, 0, 0]);
-    for (const frame of [105, 119]) expect(frame, 42, [0, 0, 255]);
-    expect(120, 4, [255, 255, 255]);
-    expect(134, 42, [12, 17, 26]);
-    expect(135, 42, [255, 255, 255]);
-    expect(164, 42, [255, 255, 255]);
-    expect(164, 92, [12, 17, 26]);
-
-    const { stdout: pcm } = await ffmpeg('-i', path, '-ac', '1', '-ar', '8000', '-f', 's16le', '-');
-    const loud = (at: number) => pcm.subarray(at * 16000, at * 16000 + 800)
-      .some((_, i) => !(i % 2) && Math.abs(pcm.readInt16LE(at * 16000 + i)) > 500);
-    assert.deepEqual([1, 2.4, 2.55, 3.4, 3.6, 5].map(loud), [false, false, true, true, false, false]);
-  });
+const video = (id: string, text = ''): WeeklyVideo => ({
+  id, video_key: id, drive_file_id: id, checksum: null, media_type: 'video', activity: 'run',
+  duration_seconds: 24, video_width: 1080, video_height: 1920, quality_score: 7,
+  shot_day: '2026-12-09', visual_summary: text,
 });
 
-test('rejects source-length footage and invalid Stack durations before encoding', async () => {
-  await withTempDir('reel-limits-', async dir => {
-    const stories = [{ asset_id: 'a', media_type: 'video' as const }];
-    // A single frame with a long display duration keeps these fixtures small.
-    const longStack = join(dir, 'long.webm');
-    const longClip = join(dir, 'long.mp4');
-    await ffmpeg('-f', 'lavfi', '-i', 'color=s=1080x1920:r=1/46', '-frames:v', '1',
-      '-c:v', 'libvpx-vp9', '-deadline', 'realtime', longStack);
-    await assert.rejects(renderWeeklyReel(await readFile(longStack), stories, async () => assert.fail()),
-      /animation dimensions or duration/);
-    await ffmpeg('-f', 'lavfi', '-i', 'color=s=1080x1920:r=1/17', '-frames:v', '1', '-c:v', 'libx264', longClip);
-    await assert.rejects(renderWeeklyReel(await stackFixture(dir), stories, () => readFile(longClip)),
-      /Invalid Story duration/);
+test('beat cuts vary in speed and length without crossing scene boundaries or repeating frames', () => {
+  const sources = [video('a','sprint'),video('b'),video('c'),video('d','Strava graphic'), video('a')];
+  const clips = [
+    { content_asset_id: 'b', start_sec: 0, end_sec: 9, visual_summary: 'road POV' },
+    { content_asset_id: 'b', start_sec: 11, end_sec: 20, visual_summary: 'selfie' },
+    { content_asset_id: 'c', start_sec: 1, end_sec: 12, visual_summary: 'rain' },
+    { content_asset_id: 'c', start_sec: 13, end_sec: 24, visual_summary: 'GPS overlay' },
+  ];
+  const plan = videoPlan(sources, clips, 13.6);
+  assert.equal(plan.frames, 466);
+  assert.equal(plan.introFrames, 52);
+  assert.ok(Math.abs(plan.musicStart + plan.introFrames / 30 - 55.3) < 1 / 30);
+  assert.equal(plan.shots[0].video.id, 'a');
+  assert.equal(plan.shots.at(-1)!.video.id, 'b');
+  assert.ok(plan.shots.at(-1)!.frames >= 75);
+  assert.equal(new Set(plan.shots.map(s => s.video.id)).size, 3);
+  assert.ok(new Set(plan.shots.map(s => s.speed)).size >= 3);
+  let frame = 0;
+  for (const [i,s] of plan.shots.entries()) {
+    const end = s.offset + s.frames * s.speed / 30;
+    assert.ok(s.offset >= 0 && end <= 24);
+    if (s.video.id === 'b') assert.ok(end <= 9 || (s.offset >= 11 && end <= 20));
+    if (s.video.id === 'c') assert.ok(s.offset >= 1 && end <= 12);
+    for (const other of plan.shots.slice(0,i).filter(o => o.video.id === s.video.id)) {
+      assert.ok(s.offset >= other.offset + other.frames * other.speed / 30 || end <= other.offset);
+    }
+    frame += s.frames;
+    const beat = frame * 139 / 1800;
+    assert.ok(Math.abs(beat - Math.round(beat)) < .04);
+  }
+  assert.equal(frame, plan.frames);
+  assert.throws(() => videoPlan([], [], 13), /No usable/);
+  assert.throws(() => videoPlan([video('a','Strava stats')], [], 13), /No usable/);
+  assert.throws(() => videoPlan([video('a')], [], 47), /Invalid/);
+});
+
+test('sparse weeks and long animations keep every slide on moving footage', () => {
+  for (const duration of [3.65, 8.6, 13.6, 16, 24.7, 45]) {
+    const p = videoPlan([{ ...video('a'), duration_seconds: 1 }], [], duration);
+    assert.ok(p.frames >= 450 && (p.frames-p.introFrames)/30 >= duration-.02);
+    assert.equal(p.shots.reduce((n,s) => n+s.frames, 0), p.frames);
+    assert.ok(p.shots.every(s => s.offset + s.frames * s.speed / 30 <= 1));
+  }
+});
+
+test('Classic plays over the cut until the last frame and only the music is audible', async () => {
+  await withTempDir('reel-check-', async dir => {
+    const master = join(dir,'master.mp3');
+    const source = join(dir,'source.mp4');
+    const output = join(dir,'reel.mp4');
+    const classic = await classicFixture(dir);
+    await ffmpeg('-f','lavfi','-i','color=c=red:s=360x640:r=30:d=24',
+      '-f','lavfi','-i','sine=frequency=300:duration=24','-c:v','libx264','-preset','ultrafast','-c:a','aac',source);
+    await ffmpeg('-f','lavfi','-i','sine=frequency=900:duration=75','-c:a','libmp3lame',master);
+    const videoBytes = await readFile(source);
+    let reads = 0;
+    const cut = await renderWeeklyReel(classic, await readFile(master), [video('a')], [], async () => {
+      reads++;
+      return videoBytes;
+    });
+    assert.equal(reads, 1);
+    assert.equal(cut.photoCount, 0);
+    assert.equal(cut.videoCount, 1);
+    await writeFile(output,cut.mp4);
+    const probe = await probeVideo(output);
+    assert.equal(probe.width,1080);
+    assert.equal(probe.height,1920);
+    assert.ok(probe.hasAudio);
+    const { stdout } = await ffmpeg('-i',output,'-vf',
+      "select='eq(n,36)+eq(n,60)+eq(n,465)',scale=108:192",'-vsync','0','-f','rawvideo','-pix_fmt','rgb24','-');
+    const pixel = (frame: number, x: number) => {
+      const i = ((frame * 192 + 7) * 108 + x) * 3;
+      return [...stdout.subarray(i,i+3)];
+    };
+    assert.ok(pixel(0,8)[1]<20);
+    assert.ok(pixel(1,8).every(v=>v>230) && pixel(1,45)[1]<20);
+    assert.ok(pixel(2,45).every(v=>v>230) && pixel(2,95)[0]>230 && pixel(2,95)[1]<20);
+    const { stdout: pcm } = await ffmpeg('-ss','8','-i',output,'-t','1','-ac','1','-ar','8000','-f','s16le','-');
+    let cycles = 0;
+    for (let i=2;i<pcm.length;i+=2) if (pcm.readInt16LE(i-2)<=0 && pcm.readInt16LE(i)>0) cycles++;
+    assert.ok(Math.abs(cycles - 900) < 5);
   });
 });

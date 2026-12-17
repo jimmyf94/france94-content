@@ -271,4 +271,109 @@ do $$ begin
   assert not exists(select from weekly_reel_reviews) and not exists(select from weekly_reel_queue),
     'no Stories left means no draft or animation-only replacement';
 end $$;
+
+-- Upgrade a reviewed Story draft in place, then exercise the raw video queue.
+\ir ../migrations/20261217164000_weekly_video_cuts.sql
+do $$ declare rel regclass; begin
+  for rel in select oid from pg_class where relnamespace='public'::regnamespace
+    and relname like 'weekly_reel_%' and relkind in ('r','v')
+  loop
+    assert not has_table_privilege('anon',rel,'select,insert,update,delete');
+    assert not has_table_privilege('authenticated',rel,'select,insert,update,delete');
+    assert has_table_privilege('service_role',rel,'select');
+  end loop;
+  execute 'create or replace view weekly_reel_animations with (security_invoker=true) as ' ||
+    regexp_replace(pg_get_viewdef('weekly_reel_animations'), '[a-f0-9]{64}',
+      encode(sha256(convert_to('fixture-parent','UTF8')), 'hex'));
+  execute 'create or replace view weekly_reel_queue with (security_invoker=true) as ' ||
+    replace(pg_get_viewdef('weekly_reel_queue'), 'now()', 'current_setting(''fixture.at'')::timestamptz');
+  assert not exists(select from weekly_reel_reviews), 'withdrawn legacy Stories stay hidden';
+  update workout_route_exports set queue=null;
+end $$;
+
+set local role service_role;
+do $$ begin
+  assert (select photo_count=1 and video_count=1 from weekly_reel_reviews), 'legacy review survives column rename';
+  assert not exists(select from weekly_reel_queue), 'keep a reviewed legacy draft';
+  update weekly_reel_drafts set reviewed_at=null;
+  assert (select not notice_only and id is not null and recap_id='classic' and cardinality(video_keys)=3
+    from weekly_reel_queue), 'a notified but unreviewed legacy draft gets a video cut';
+end $$;
+reset role;
+
+savepoint fresh_week;
+delete from weekly_reel_drafts;
+delete from strava_story_drafts;
+set local fixture.at='2026-03-29 17:09:59Z';
+do $$ begin
+  assert (select week_number=12 and not notice_only from weekly_reel_queue);
+end $$;
+set local fixture.at='2026-03-29 17:10:00Z';
+do $$ begin
+  update workout_week_exports set drive=drive #- '{files,S13_2026-03-23_2026-03-29_bilan_stack_white.webm}';
+  assert (select week_number=13 and filename='S13_2026-03-23_2026-03-29_bilan_animation_white.webm'
+    and recap_id='classic' and id is null and not notice_only from weekly_reel_queue),
+    'Sunday 19:10 Paris with no Stack or Stories';
+  update content_assets set suggested_title='Strava overlay' where drive_file_id='alternate';
+  update content_assets set duration_seconds=0.99 where drive_file_id='midweek';
+  update content_assets set reuse_allowed_after=now()+interval '1 day' where drive_file_id='monday';
+  assert not exists(select from weekly_reel_queue), 'no photos, short, branded, reserved or prior-week footage';
+  update content_assets set reuse_allowed_after=null, duration_seconds=1 where drive_file_id='monday';
+  assert (select cardinality(video_keys)=1 from weekly_reel_queue), 'one full second of clean video suffices';
+  update workout_week_exports set drive=jsonb_set(drive,'{weeklyParent}','"wrong-parent"');
+  assert not exists(select from weekly_reel_queue), 'wrong folder';
+  update workout_week_exports set drive=jsonb_set(drive,'{weeklyParent}','"fixture-parent"')
+    #- '{files,S13_2026-03-23_2026-03-29_bilan_animation_white.webm}';
+  assert not exists(select from weekly_reel_queue), 'classic animation required';
+end $$;
+rollback to fresh_week;
+
+set local role service_role;
+do $$ declare t timestamptz:=current_setting('fixture.at'); begin
+  assert (select video_keys=array(select video_key from weekly_reel_videos
+    where week_start='2026-03-23' order by id) from weekly_reel_queue), 'snapshot sorted by immutable asset ID';
+  update weekly_reel_drafts set status='rendering', attempts=attempts+1, recap_id='classic',
+    next_attempt_at=t+interval '20 minutes', notified_at=null;
+  assert not exists(select from weekly_reel_queue) and not exists(select from weekly_reel_reviews), 'active lease';
+  update weekly_reel_drafts set next_attempt_at=t;
+  assert (select not notice_only from weekly_reel_queue), 'expired video lease retries';
+  update weekly_reel_drafts set status='ready', rendered_at=t, video_count=2, photo_count=0,
+    video_keys=(select video_keys from weekly_reel_queue), story_keys=null, reconstruct_stories=false,
+    asset_ids=array(select id from weekly_reel_videos where drive_file_id in ('midweek','monday') order by shot_day desc);
+  assert (select notice_only from weekly_reel_queue) and (select video_count=2 from weekly_reel_reviews),
+    'selection can be a reordered subset, notification retry keeps the original version';
+  begin
+    update weekly_reel_drafts set video_count=1,photo_count=1;
+    raise exception 'photo accepted in video cut';
+  exception when check_violation then null;
+  end;
+  update weekly_reel_drafts set notified_at=t;
+  assert not exists(select from weekly_reel_queue), 'notification delivered once';
+end $$;
+reset role;
+
+do $$ begin
+  update content_assets set checksum='changed' where drive_file_id='midweek';
+  assert not exists(select from weekly_reel_reviews) and (select not notice_only from weekly_reel_queue),
+    'changed selected bytes block review and trigger a new cut';
+  update content_assets set checksum=null,usage_status='approved_pending' where drive_file_id='midweek';
+  assert not exists(select from weekly_reel_reviews), 'selected video must stay selectable';
+  update content_assets set usage_status='unused' where drive_file_id='midweek';
+  assert exists(select from weekly_reel_reviews) and not exists(select from weekly_reel_queue);
+  update content_assets set duration_seconds=9 where drive_file_id='alternate';
+  assert (select not notice_only from weekly_reel_queue), 'refresh when even unselected planner inputs change';
+  update weekly_reel_drafts set status='shared';
+  assert exists(select from weekly_reel_reviews) and not exists(select from weekly_reel_queue), 'protect shared cut';
+  update weekly_reel_drafts set status='dismissed';
+  assert not exists(select from weekly_reel_queue), 'protect dismissed cut';
+  update weekly_reel_drafts set status='ready',reviewed_at=now();
+  assert not exists(select from weekly_reel_queue), 'protect reopened cut';
+  update workout_week_exports set privacy_change=true;
+  assert not exists(select from weekly_reel_reviews), 'withdrawn classic recap hides the video';
+  update workout_week_exports set privacy_change=false,drive=jsonb_set(drive,
+    '{files,S13_2026-03-23_2026-03-29_bilan_animation_white.webm}','"replacement"');
+  update weekly_reel_drafts set reviewed_at=null;
+  assert not exists(select from weekly_reel_reviews) and
+    (select recap_id='replacement' and not notice_only from weekly_reel_queue), 'changed classic recap';
+end $$;
 rollback;

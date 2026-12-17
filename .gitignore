@@ -17,3 +17,4 @@ logs/backfill-nohup.out
 !supabase/migrations/20261217151500_weekly_reels.sql
 !supabase/tests/weekly_reels.sql
 !supabase/migrations/20261217161000_weekly_story_sequence.sql
+!supabase/migrations/20261217164000_weekly_video_cuts.sql
