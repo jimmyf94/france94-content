@@ -45,7 +45,7 @@ async function render(drive: drive_v3.Drive, match: StoryMatch): Promise<Buffer>
     await writeFile(sourcePath, await fetchDriveFileMedia(drive, match.drive_file_id, maxAnalysisFileBytes()));
     await renderStravaStory({
       sourcePath, overlayPath, outputPath, mediaType: match.media_type,
-      recolor: storyRecolor(match),
+      discipline: match.discipline, recolor: storyRecolor(match),
     });
     return readFile(outputPath);
   });

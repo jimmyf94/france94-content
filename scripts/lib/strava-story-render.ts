@@ -19,18 +19,20 @@ type StoryInputs = {
   overlayPath: string;
   outputPath: string;
   mediaType: 'image' | 'video';
+  discipline: string;
   recolor?: 'white' | 'orange';
 };
 
 /** One transparent layer shared by the photo and video renderers. */
-async function storyLayer(overlayPath: string, recolor: StoryInputs['recolor']): Promise<Buffer> {
+async function storyLayer({ overlayPath, discipline, recolor }: StoryInputs): Promise<Buffer> {
   const png = sharp(overlayPath, { limitInputPixels: 4096 * 4096 });
   const meta = await png.metadata();
   if (meta.format !== 'png' || !meta.hasAlpha) throw new Error('Expected a transparent recap PNG');
 
+  const scale = discipline === 'Cycling' || discipline === 'Running' ? 1.15 : 1;
   const { data, info } = await png
     .trim({ background: '#00000000', threshold: 1, lineArt: true })
-    .resize(900, 800, { fit: 'inside' })
+    .resize(Math.round(900 * scale), Math.round(800 * scale), { fit: 'inside' })
     .toColourspace('srgb')
     .ensureAlpha()
     .raw()
@@ -60,7 +62,7 @@ async function storyLayer(overlayPath: string, recolor: StoryInputs['recolor']):
 }
 
 export async function renderStravaStory(opts: StoryInputs): Promise<void> {
-  const layer = await storyLayer(opts.overlayPath, opts.recolor);
+  const layer = await storyLayer(opts);
   if (opts.mediaType === 'image') {
     await sharp(opts.sourcePath)
       .autoOrient()

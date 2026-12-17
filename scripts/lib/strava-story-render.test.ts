@@ -24,6 +24,31 @@ async function pixel(file: string, left: number, top: number) {
   return sharp(file).extract({ left, top, width: 1, height: 1 }).raw().toBuffer();
 }
 
+// Measure the artwork on a black frame, ignoring compression noise.
+async function artworkBounds(file: string) {
+  const { info } = await sharp(file).trim({ background: 'black', threshold: 150, lineArt: true })
+    .raw().toBuffer({ resolveWithObject: true });
+  return [info.width, info.height, -info.trimOffsetLeft!, -info.trimOffsetTop! + info.height];
+}
+
+test('only bike and run photos enlarge the overlay by 15%, centered above the sticker area', async () => {
+  await withTempDir('story-scale-', async dir => {
+    const sourcePath = path.join(dir, 'source.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    const wide = await overlay(dir);
+    const tall = path.join(dir, 'tall.png');
+    await sharp(wide).rotate(90).toFile(tall);
+    await sharp({ create: { width: 108, height: 192, channels: 3, background: 'black' } }).jpeg().toFile(sourcePath);
+    for (const [discipline, overlayPath, width, height] of [
+      ['Cycling', wide, 1035, 518], ['Running', tall, 460, 920],
+      ['Swimming', tall, 400, 800], ['Strength', wide, 900, 450],
+    ] as const) {
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', discipline });
+      assert.deepEqual(await artworkBounds(outputPath), [width, height, Math.floor((1080 - width) / 2), 1380], discipline);
+    }
+  });
+});
+
 test('photo uses EXIF rotation, respects PNG alpha, and reserves sticker space', async () => {
   await withTempDir('story-photo-', async dir => {
     const sourcePath = path.join(dir, 'photo.jpg');
@@ -31,7 +56,7 @@ test('photo uses EXIF rotation, respects PNG alpha, and reserves sticker space',
     await sharp(Buffer.from(`<svg width="320" height="180" xmlns="http://www.w3.org/2000/svg">
       <rect width="320" height="180" fill="white"/><rect width="80" height="180" fill="red"/>
     </svg>`)).withMetadata({ orientation: 6 }).jpeg().toFile(sourcePath);
-    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'image' });
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'image', discipline: 'Strength' });
     const meta = await sharp(outputPath).metadata();
     assert.deepEqual([meta.width, meta.height, meta.format, meta.orientation], [1080, 1920, 'jpeg', undefined]);
     const [red, green] = await pixel(outputPath, 540, 300);
@@ -50,7 +75,7 @@ test('monochrome stats use orange ink without changing their opacity', async () 
     await sharp({ create: { width: 108, height: 192, channels: 3, background: 'white' } }).jpeg().toFile(sourcePath);
     for (const color of ['white', 'black']) {
       const overlayPath = await overlay(dir, color, 0.5);
-      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolor: 'orange' });
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', discipline: 'Running', recolor: 'orange' });
       const [r, g, b] = await pixel(outputPath, 540, 960);
       assert.ok(r > 248 && Math.abs(g - 168) < 5 && Math.abs(b - 127) < 5);
       assert.ok((await pixel(outputPath, 540, 1100)).every(channel => channel > 250));
@@ -66,7 +91,7 @@ test('swim stats keep native white or recolor to white with the original alpha a
     for (const color of ['white', 'black', '#FC5200']) {
       const overlayPath = await overlay(dir, color, 0.5);
       const recolor = color === 'white' ? undefined : 'white';
-      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', recolor });
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', discipline: 'Swimming', recolor });
       assert.ok((await pixel(outputPath, 540, 960)).every(channel => Math.abs(channel - 160) < 5));
       assert.ok((await pixel(outputPath, 540, 1100)).every(channel => Math.abs(channel - 64) < 5));
     }
@@ -78,7 +103,7 @@ test('non-PNG files and blank overlays do not produce a reviewable draft', async
     const sourcePath = path.join(dir, 'photo.jpg');
     const outputPath = path.join(dir, 'story.jpg');
     await sharp({ create: { width: 100, height: 100, channels: 3, background: 'white' } }).jpeg().toFile(sourcePath);
-    const opts = { sourcePath, outputPath, mediaType: 'image' as const };
+    const opts = { sourcePath, outputPath, mediaType: 'image' as const, discipline: 'Running' };
     await assert.rejects(renderStravaStory({ ...opts, overlayPath: sourcePath }), /transparent recap/);
     await assert.rejects(renderStravaStory({ ...opts, overlayPath: await overlay(dir, 'none') }), /Empty recap/);
   });
@@ -91,13 +116,14 @@ test('video preserves audio, strips location, clips to 15s and keeps the overlay
     await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=10:d=16',
       '-f', 'lavfi', '-i', 'sine=frequency=440:duration=16', '-metadata', 'location=+48.86+002.35/',
       '-c:v', 'libx264', '-c:a', 'aac', sourcePath);
-    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video' });
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video', discipline: 'Cycling' });
     const result = await probeVideo(outputPath);
     assert.deepEqual([result.width, result.height, result.hasAudio, result.latitude], [1080, 1920, true, null]);
     assert.equal(result.durationSeconds, 15);
     assert.ok((await stat(outputPath)).size < 30_000_000);
     const frame = path.join(dir, 'frame.png');
     await ffmpeg('-ss', '14.8', '-i', outputPath, '-frames:v', '1', frame);
+    assert.deepEqual(await artworkBounds(frame), [1035, 518, 22, 1380]);
     const ink = await pixel(frame, 540, 960);
     assert.ok(ink[0] > 230 && Math.abs(ink[1] - 82) < 15 && ink[2] < 15);
     assert.ok((await pixel(frame, 540, 1100)).every(channel => channel < 10));
@@ -112,12 +138,13 @@ test('silent rotated clips stay short and play upright', async () => {
     await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=30:d=0.5,drawbox=x=0:y=0:w=80:h=180:color=red:t=fill',
       '-c:v', 'libx264', original);
     await ffmpeg('-display_rotation', '-90', '-i', original, '-c', 'copy', sourcePath);
-    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video' });
+    await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video', discipline: 'Running' });
     const result = await probeVideo(outputPath);
     assert.deepEqual([result.width, result.height, result.hasAudio, result.durationSeconds], [1080, 1920, false, 0.5]);
     const frame = path.join(dir, 'frame.png');
     await ffmpeg('-i', outputPath, '-frames:v', '1', frame);
     const [red, green] = await pixel(frame, 540, 300);
     assert.ok(red > 220 && green < 20);
+    assert.ok((await pixel(frame, 40, 1050))[0] > 230);
   });
 });
