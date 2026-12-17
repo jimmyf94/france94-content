@@ -145,7 +145,10 @@ export async function prepareWeeklyReel(
         return result;
       }
       result.rendered++;
-      if (attempt > 1) await bucket.remove([id + '-' + (attempt - 1) + '.mp4']);
+      if (attempt > 1) {
+        const previous = id + '-' + (attempt - 1);
+        await bucket.remove([previous + '.mp4', previous + '-silent.mp4']);
+      }
     }
     step = 'verify';
     const [review, pending] = await Promise.all([

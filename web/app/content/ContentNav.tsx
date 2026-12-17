@@ -25,6 +25,7 @@ const PRIMARY_TABS = [
   { label: 'Review', href: '/content/review' },
   { label: 'Stories', href: '/content/stories' },
   { label: 'Weekly Reels', href: '/content/weekly-reels' },
+  { label: 'Music', href: '/content/music' },
   { label: 'Publishing', href: '/content/publishing' },
   { label: 'Feedback', href: '/content/feedback' },
 ] as const;

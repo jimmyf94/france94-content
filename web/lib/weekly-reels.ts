@@ -10,6 +10,7 @@ export type WeeklyReel = {
   status: typeof reviewStates[number];
   rendered_at: string;
   attempts: number;
+  postedWithAudio?: boolean;
 };
 
 export const validReelId = (id: string) => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);

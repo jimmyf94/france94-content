@@ -47,6 +47,7 @@ export const config = {
   matcher: [
     '/content/stories/:path*',
     '/content/weekly-reels/:path*',
+    '/content/music/:path*',
     '/content/review',
     '/content/review/:path*',
     '/content/assets',

@@ -17,6 +17,11 @@ async function review(req: NextRequest, { params }: ReelContext, edit: boolean) 
   const { data, error } = await visibleReels().eq('id', id).maybeSingle();
   if (error) return reelResponse({ error: 'Could not load Reel' }, 503);
   if (!data) return reelResponse({ error: 'Reel unavailable' }, 404);
+  if (!edit && data.status === 'shared') {
+    const receipt = await getSupabaseServiceRole().from('weekly_reel_drafts').select('music_media_id')
+      .eq('id', id).eq('attempts', data.attempts).maybeSingle();
+    return reelResponse({ item: { ...data, postedWithAudio: !!receipt.data?.music_media_id } });
+  }
   if (!edit) return reelResponse({ item: data });
 
   const parsed = action.safeParse(await req.json().catch(() => null));

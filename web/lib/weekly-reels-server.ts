@@ -13,7 +13,7 @@ export function reelResponse(data: unknown, status = 200) {
   return Response.json(data, { status, headers: { 'Cache-Control': 'private, no-store' } });
 }
 
-export async function reviewAccess(req: NextRequest, id?: string) {
+export async function reviewActor(req: NextRequest, id?: string) {
   const denied = assertReviewAuthorized(req);
   if (denied) return denied;
   if (id !== undefined && !validReelId(id)) return reelResponse({ error: 'Invalid Reel' }, 400);
@@ -21,7 +21,12 @@ export async function reviewAccess(req: NextRequest, id?: string) {
   const { data: { user }, error } = await auth.auth.getUser();
   if (error || !user?.email || !isEmailAllowlisted(user.email)) return reelResponse({ error: 'Unauthorized' }, 401);
   if (!hasContentAppAccess(user)) return reelResponse({ error: 'Forbidden' }, 403);
-  return null;
+  return { id: user.id, owner: Array.isArray(user.app_metadata.apps) && user.app_metadata.apps.includes('*') };
+}
+
+export async function reviewAccess(req: NextRequest, id?: string) {
+  const actor = await reviewActor(req, id);
+  return actor instanceof Response ? actor : null;
 }
 
 // Check the live view on every read so withdrawn source media cannot be signed.

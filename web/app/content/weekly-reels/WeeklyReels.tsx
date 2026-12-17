@@ -1,7 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+
+import { MusicPanel } from '../music/MusicPanel';
 
 import { reelFilename, type WeeklyReel } from '@/lib/weekly-reels';
 
@@ -71,6 +73,10 @@ function Weeks({ items }: { items: WeeklyReel[] }) {
 
 function Review({ draft }: { draft: WeeklyReel }) {
   const [item, setItem] = useState(draft);
+  const video = useRef<HTMLVideoElement>(null);
+  const [music, setMusic] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [posted, setPosted] = useState(!!draft.postedWithAudio);
   const [media, setMedia] = useState<{ url: string; file?: File } | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
   const [shareFailed, setShareFailed] = useState(false);
@@ -141,53 +147,71 @@ function Review({ draft }: { draft: WeeklyReel }) {
   }
 
   return (
-    <div className="grid items-center gap-4 md:grid-cols-2 md:gap-8">
-      <div className="mx-auto grid aspect-[9/16] w-[min(100%,26dvh)] place-items-center overflow-hidden rounded-xl border border-[var(--border)] bg-black md:w-[min(100%,38dvh)]">
-        {previewFailed ? (
-          <p role="alert" className="p-3 text-center text-sm">Preview unavailable. <Reload /></p>
-        ) : !media ? (
-          <p role="status" className="animate-pulse text-sm text-[var(--muted)]">Preparing Reel…</p>
-        ) : (
-          <video className="h-full w-full object-contain" controls playsInline preload="auto" src={media.url}
-            aria-label={'Weekly Reel for ' + range(item)} onError={() => setPreviewFailed(true)} />
-        )}
+    <div className={'grid gap-4 md:grid-cols-2 md:gap-8 ' + (music ? 'items-start' : 'items-center')}>
+      <div className={music ? 'sticky top-0 z-10 bg-[var(--bg)] pb-1 md:top-4' : ''}>
+        <div className={'mx-auto grid aspect-[9/16] place-items-center overflow-hidden rounded-xl border border-[var(--border)] bg-black md:w-[min(100%,38dvh)] ' + (music ? 'w-[min(100%,18dvh)]' : 'w-[min(100%,26dvh)]')}>
+          {previewFailed ? (
+            <p role="alert" className="p-3 text-center text-sm">Preview unavailable. <Reload /></p>
+          ) : !media ? (
+            <p role="status" className="animate-pulse text-sm text-[var(--muted)]">Preparing Reel…</p>
+          ) : (
+            <video ref={video} className="h-full w-full object-contain" controls playsInline preload="auto" src={media.url}
+              aria-label={'Weekly Reel for ' + range(item)} onError={() => setPreviewFailed(true)} />
+          )}
+        </div>
       </div>
-      <section>
+      <section className="min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h1 className="text-xl font-semibold tracking-tight">Week {item.week_number}</h1>
           <span role="status" className="cockpit-pill">{saving ? 'Saving…' : labels[item.status]}</span>
         </div>
         <p className="mt-1 text-sm">{range(item)}</p>
         <p className="mt-0.5 text-sm text-[var(--muted)]">{summary(item)}</p>
-        <div className="mt-4 flex flex-wrap gap-2">
-          {media?.file && (
-            <button type="button" className="cockpit-btn-primary min-h-11 flex-1" onClick={() => void share()}>Share MP4…</button>
-          )}
-          <a href={media?.file ? media.url : preview + '&download=1'} download={filename}
-            className={`${media?.file ? 'cockpit-btn-secondary' : 'cockpit-btn-primary'} inline-flex min-h-11 flex-1 items-center justify-center whitespace-nowrap`}>
-            Download MP4
-          </a>
-        </div>
-        {shareFailed && <p role="alert" className="mt-2 text-sm text-[var(--warn)]">Sharing failed. Download the MP4 instead.</p>}
         {item.status === 'ready' && (
-          <p className="mt-3 text-sm text-[var(--muted)]">
-            {item.photo_count > 0
-              ? 'Preview the edit and sound.'
-              : 'Check that the recap stays readable over the footage and the cuts match the beat.'}{' '}
-            Open the MP4 in Instagram to post when ready.
-          </p>
+          <button type="button" aria-expanded={music} disabled={busy || saving || !media}
+            className="cockpit-btn-secondary my-3 min-h-11 w-full"
+            onClick={() => { video.current?.pause(); setMusic(!music); }}>
+            {music ? '← Back to original MP4' : '♫  Choose music'}
+          </button>
         )}
-        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
-          {item.status === 'ready' ? (
-            <>
-              <button type="button" className="min-h-11 text-sm text-[var(--muted)] hover:text-white" disabled={saving} onClick={() => void save('dismissed')}>Dismiss</button>
-              <button type="button" className="cockpit-btn-secondary min-h-11" disabled={saving} onClick={() => void save('shared')}>Mark as posted</button>
-            </>
-          ) : (
-            <button type="button" className="cockpit-btn-secondary min-h-11" disabled={saving} onClick={() => void save('ready')}>Reopen</button>
-          )}
-        </div>
-        {saveError && <p role="alert" className="mt-2 text-sm">Couldn’t update the Reel. <Reload /></p>}
+        {music ? (
+          <MusicPanel reel={item} video={video} onBusy={setBusy} onPublished={() => {
+            setMusic(false);
+            setPosted(true);
+            setItem({ ...item, status: 'shared' });
+          }} />
+        ) : <>
+            {posted && <p className="mt-3 text-sm text-[var(--good)]" role="status">Reel posted with Instagram audio. This file keeps the original edit.</p>}
+            <div className="mt-2 flex flex-wrap gap-2">
+              {media?.file && (
+                <button type="button" className="cockpit-btn-primary min-h-11 flex-1" onClick={() => void share()}>Share MP4…</button>
+              )}
+              <a href={media?.file ? media.url : preview + '&download=1'} download={filename}
+                className={`${media?.file ? 'cockpit-btn-secondary' : 'cockpit-btn-primary'} inline-flex min-h-11 flex-1 items-center justify-center whitespace-nowrap`}>
+                Download MP4
+              </a>
+            </div>
+            {shareFailed && <p role="alert" className="mt-2 text-sm text-[var(--warn)]">Sharing failed. Download the MP4 instead.</p>}
+            {item.status === 'ready' && (
+              <p className="mt-3 text-sm text-[var(--muted)]">
+                {item.photo_count > 0
+                  ? 'Preview the edit and sound.'
+                  : 'Check that the recap stays readable over the footage and the cuts match the beat.'}{' '}
+                Open the MP4 in Instagram to post when ready.
+              </p>
+            )}
+            <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
+              {item.status === 'ready' ? (
+                <>
+                  <button type="button" className="min-h-11 text-sm text-[var(--muted)] hover:text-white" disabled={saving} onClick={() => void save('dismissed')}>Dismiss</button>
+                  <button type="button" className="cockpit-btn-secondary min-h-11" disabled={saving} onClick={() => void save('shared')}>Mark as posted</button>
+                </>
+              ) : !posted && (
+                <button type="button" className="cockpit-btn-secondary min-h-11" disabled={saving} onClick={() => void save('ready')}>Reopen</button>
+              )}
+            </div>
+            {saveError && <p role="alert" className="mt-2 text-sm">Couldn’t update the Reel. <Reload /></p>}
+        </>}
       </section>
     </div>
   );
