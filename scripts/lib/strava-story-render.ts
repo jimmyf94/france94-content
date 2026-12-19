@@ -82,9 +82,16 @@ export async function renderStravaStory(opts: StoryInputs): Promise<void> {
   const toSdr = transfer === 'arib-std-b67' || transfer === 'smpte2084'
     ? ',zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p'
     : '';
-  // ffmpeg auto-rotates before cropping. Respect sample aspect ratio on non-square sources.
-  const transform = `[0:V:0]fps=30,crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)',` +
-    `scale=${WIDTH}:${HEIGHT},setsar=1${toSdr}[base];[base][1:v]overlay=0:0[out]`;
+  // Instagram requires at least three seconds. Pad only the first 90 frames
+  // with the last image so longer clips retain their exact length, even when
+  // the source's audio duration and actual picture duration disagree.
+  const transform = '[0:V:0]fps=30:start_time=0,split[head][tail];' +
+    '[head]trim=end_frame=90,tpad=stop_mode=clone:stop=90,trim=end_frame=90[intro];' +
+    '[tail]trim=start_frame=90,setpts=PTS-STARTPTS[rest];' +
+    '[intro][rest]concat=n=2:v=1:a=0,' +
+    `crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)',` +
+    `scale=${WIDTH}:${HEIGHT},setsar=1${toSdr}[base];[base][1:v]overlay=0:0,` +
+    'sidedata=mode=delete:type=DISPLAYMATRIX[out]';
   await withTempDir('fr94-story-', async dir => {
     const layerPath = path.join(dir, 'recap.png');
     await writeFile(layerPath, layer);
@@ -94,11 +101,13 @@ export async function renderStravaStory(opts: StoryInputs): Promise<void> {
       '-protocol_whitelist', 'file', '-t', '15', '-i', path.resolve(opts.sourcePath), '-i', layerPath,
       '-filter_complex', transform, '-map', '[out]', '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '18',
-      '-maxrate', '12M', '-bufsize', '18M',
+      '-maxrate', '12M', '-bufsize', '18M', '-r', '30', '-g', '60', '-bf', '0', '-x264-params', 'open-gop=0',
       ...(probe.hasAudio ? [
-        '-map', '0:a:0', '-af', 'apad', '-shortest', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+        '-map', '0:a:0', '-af', 'apad', '-shortest', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
       ] : []),
-      '-t', '15', '-movflags', '+faststart', '-f', 'mp4', path.resolve(opts.outputPath),
+      // The Story API forbids edit lists. Keep AAC priming from shifting the video clock.
+      '-t', '15', '-avoid_negative_ts', 'disabled', '-use_editlist', '0',
+      '-movflags', '+faststart', '-f', 'mp4', path.resolve(opts.outputPath),
     ], { timeout: 180_000 });
   });
 }

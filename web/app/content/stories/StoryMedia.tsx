@@ -4,6 +4,8 @@ import type { StoryDraft } from '@/lib/strava-stories';
 
 import { StoryActions } from './StoryActions';
 
+const mention = '@france94tri';
+
 function Sticker({ name, value }: { name: string; value: string }) {
   const [feedback, setFeedback] = useState('');
   useEffect(() => {
@@ -44,6 +46,10 @@ export function StoryMedia({ item, mediaUrl, onUpdate }: {
   const [media, setMedia] = useState<Media | null>(null);
   const [preview, setPreview] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [shareError, setShareError] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [copy, setCopy] = useState<'copied' | 'failed'>();
+  const copyOnShare = !!media?.file && typeof navigator.clipboard?.writeText === 'function'
+    && copy !== 'failed' && !shareError;
   const video = item.media_type === 'video';
   const filename = `France94-${item.activity_date}-${item.id}.${video ? 'mp4' : 'jpg'}`;
 
@@ -79,13 +85,27 @@ export function StoryMedia({ item, mediaUrl, onUpdate }: {
     };
   }, [filename, mediaUrl, video]);
 
+  async function copyMention() {
+    try {
+      await navigator.clipboard.writeText(mention);
+      setCopy('copied');
+    } catch {
+      setCopy('failed');
+    }
+  }
+
   async function share() {
-    if (!media?.file) return;
+    if (!media?.file || sharing) return;
+    setSharing(true);
     setShareError(false);
+    // Both APIs need the same tap. Awaiting the clipboard can block iOS sharing.
+    if (copyOnShare) void copyMention();
     try {
       await navigator.share({ files: [media.file] });
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) setShareError(true);
+    } finally {
+      setSharing(false);
     }
   }
 
@@ -99,7 +119,8 @@ export function StoryMedia({ item, mediaUrl, onUpdate }: {
         ) : video ? (
           <video
             src={media.url} className="h-full w-full object-contain" controls playsInline preload="auto"
-            onLoadedData={() => setPreview('ready')} onError={() => setPreview('failed')}
+            onLoadedData={() => setPreview('ready')} onCanPlay={() => setPreview('ready')}
+            onPlaying={() => setPreview('ready')} onError={() => setPreview('failed')}
           />
         ) : (
           <img
@@ -114,12 +135,15 @@ export function StoryMedia({ item, mediaUrl, onUpdate }: {
           <section>
             <h2 className="font-semibold">Post with stickers</h2>
             <p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">
-              Open this file in Instagram Stories on your personal account. Add both stickers before posting.
+              Sharing sends the file only. In Instagram Stories, tap <strong>Mention</strong>, paste or type {mention} and select the account.
+              Add <strong>Link</strong> for france94.fr.
             </p>
-            <div className="my-3 flex gap-2">
+            <div className="my-3 flex flex-wrap gap-2">
               {!media && <button className="cockpit-btn-primary min-h-11 flex-1" disabled>Preparing…</button>}
               {media?.file && (
-                <button className="cockpit-btn-primary flex-1 min-h-11" onClick={() => void share()}>Share file…</button>
+                <button className="cockpit-btn-primary min-h-11 grow" disabled={sharing} onClick={() => void share()}>
+                  {sharing ? 'Sharing…' : copyOnShare ? 'Copy @france94tri & share…' : 'Share file…'}
+                </button>
               )}
               <a
                 href={media?.file ? media.url : `${mediaUrl}&download=1`}
@@ -129,8 +153,10 @@ export function StoryMedia({ item, mediaUrl, onUpdate }: {
                 Download {video ? 'MP4' : 'JPG'}
               </a>
             </div>
-            {shareError && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">Sharing failed. Download the file instead.</p>}
-            <Sticker name="Mention" value="@france94tri" />
+            {shareError && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">Sharing failed. Try sharing the file alone or download it.</p>}
+            {copy === 'failed' && <p role="alert" className="text-sm text-[var(--warn)]">Copy failed. Type {mention} in the Mention sticker.</p>}
+            {copy === 'copied' && <p role="status" className="text-sm text-[var(--muted)]">Handle copied. Select the account in Instagram to tag it.</p>}
+            <Sticker name="Mention" value={mention} />
             <Sticker name="Link" value="https://france94.fr" />
           </section>
         </StoryActions>

@@ -27,22 +27,35 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
   const draftUrl = `/api/content-review/stories/${item.id}`;
   const url = `${draftUrl}/publish`;
   const [info, setInfo] = useState<StoryPublishInfo | null>(null);
-  const [check, setCheck] = useState(0);
   const [pending, setPending] = useState<'publishing' | 'saving' | null>(null);
   const [saveError, setSaveError] = useState(false);
   const inFlight = useRef(false);
+  const processing = useRef(false);
 
   useEffect(() => {
+    if (pending || (info && info.state !== 'publishing')) return;
+    // The server owns the approved job. Reloads and progress checks are GET-only.
+    const polling = info?.state === 'publishing';
+    if (polling) processing.current = true;
     const controller = new AbortController();
-    void publishInfo(url, { signal: controller.signal }).then(result => {
-      if (!controller.signal.aborted) setInfo(result);
-    });
-    return () => controller.abort();
-  }, [url, check]);
+    const timer = window.setTimeout(async () => {
+      const result = await publishInfo(url, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (processing.current && result.state === 'available') {
+        setInfo({ ...result, state: 'failed', message: 'Studio didn’t post this Story. Review it before trying again.' });
+      } else {
+        setInfo(result);
+      }
+      if (result.state !== 'publishing' && result.state !== 'uncertain') processing.current = false;
+    }, polling ? 10_000 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [url, info, pending]);
 
   function checkStatus() {
     setInfo(null);
-    setCheck(n => n + 1);
   }
 
   const editable = info && ['available', 'unavailable', 'failed'].includes(info.state) && !item.refresh_requested;
@@ -52,7 +65,7 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
   async function publishNow() {
     if (!direct || !previewReady || inFlight.current) return;
     if (!window.confirm(
-      `Publish this Story live on @${target} now?\n\nInstagram will mention @france94tri automatically. This version has no clickable link or stickers.\n\nFor the france94.fr link sticker, cancel and use “Post with stickers”.`,
+      `Publish this Story live on @${target} now?\n\nStudio will ask Instagram to tag @france94tri. No link sticker.\n\nTo add france94.fr, cancel and use “Post with stickers”.`,
     )) return;
     inFlight.current = true;
     setPending('publishing');
@@ -94,7 +107,7 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
   }
 
   if (pending === 'publishing') {
-    return <p role="status">Publishing to @{target}… This can take up to a minute.</p>;
+    return <p role="status">Publishing to @{target}… Video processing can take up to 5 minutes.</p>;
   }
   if (pending === 'saving' || !info) {
     return <p role="status">{pending ? 'Saving…' : 'Checking publishing status…'}</p>;
@@ -110,9 +123,12 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
   if (info.state === 'publishing' || info.state === 'uncertain') {
     return (
       <div className="space-y-3">
-        <p role="status" className="font-medium">{info.state === 'publishing' ? 'Publication in progress' : 'Publication unconfirmed'}</p>
+        <p role="status" className="font-medium">{info.state === 'publishing'
+          ? `Publishing to ${target ? '@' + target : 'Instagram'}…` : 'Publication unconfirmed'}</p>
         {info.message && <p className="text-sm text-[var(--muted)]">{info.message}</p>}
-        <p className="text-sm">Check Instagram before posting again to avoid a duplicate.</p>
+        <p className="text-sm">{info.state === 'publishing'
+          ? 'Video processing can take up to 5 minutes. Studio checks the status automatically.'
+          : 'Check Instagram before posting again to avoid a duplicate.'}</p>
         <button className="cockpit-btn-secondary min-h-11" onClick={checkStatus}>Check status</button>
       </div>
     );
@@ -128,7 +144,7 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
             <section className="mb-4 border-b border-[var(--border)] pb-4">
               <h2 className="break-all font-semibold">Publish now to @{target}</h2>
               <p className="my-2 text-sm text-[var(--muted)]">
-                Includes an automatic mention of @france94tri. <strong className="text-[var(--text)]">No clickable link or stickers.</strong>
+                Instagram adds the @france94tri tag when posting. It won’t appear in this preview. <strong className="text-[var(--text)]">No link sticker.</strong>
               </p>
               <button className="cockpit-btn-secondary min-h-11 w-full disabled:opacity-50" onClick={() => void publishNow()} disabled={!previewReady}>
                 Publish directly

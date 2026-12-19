@@ -17,6 +17,7 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     '/api/content-review/weekly-reels/*/soundtrack': ffmpeg,
     '/api/content-review/weekly-reels/*/beat-edit': ffmpeg,
+    '/api/content-review/stories/*/publish': ffmpeg,
     '/api/cron/drive-inbox': ffmpeg,
     'app/api/content-review/**': [
       '../scripts/prompts/**/*.txt',

@@ -3,6 +3,7 @@ import {
   createTaggedStory, getStoryAccount, publishTaggedStory, StoryGraphError, storyContainerStatus,
 } from '@fr94/publishing/instagram-story';
 
+import { storyVideoPath } from './story-video';
 import type { StoryPublishInfo } from './strava-stories';
 
 type Approval = {
@@ -13,7 +14,15 @@ type Approval = {
   export_revision: string;
 };
 type Claim = { id: string; token: string; username: string };
+type Processing = {
+  defer?: (task: () => Promise<void>) => void;
+  videoPath?: typeof storyVideoPath;
+};
 const drafts = 'strava_story_drafts';
+const lifetime = 300_000;
+const preparing = (username: string): StoryPublishInfo => ({ state: 'publishing', username });
+const timedOut = 'Instagram didn’t finish preparing this Story. No publish request was sent.';
+
 const now = () => new Date().toISOString();
 const unavailable = (message?: string): StoryPublishInfo => ({ state: 'unavailable', username: null, message });
 const uncertain = (username: string | null): StoryPublishInfo => ({
@@ -56,12 +65,15 @@ async function release(db: SupabaseClient, claim: Claim, message: string, reject
 async function reconcile(db: SupabaseClient, claim: Claim, started: string, submitted: string | null, container: string | null): Promise<StoryPublishInfo> {
   const { username } = claim;
   if (!submitted) {
-    if (Date.now() - Date.parse(started) < 90_000) return { state: 'publishing', username };
+    if (Date.now() - Date.parse(started) < lifetime) return preparing(username);
     return release(db, claim, 'Preparation timed out before submission. Review and confirm again.');
   }
   if (!container) return uncertain(username);
   const status = await storyContainerStatus(container).catch(() => null);
   if (status === 'PUBLISHED') return recordPublication(db, claim);
+  if ((status === 'FINISHED' || status === 'IN_PROGRESS') && Date.now() - Date.parse(submitted) < 15_000) {
+    return preparing(username);
+  }
   if (status === 'ERROR' || status === 'EXPIRED') {
     return release(db, claim, 'Instagram did not publish this Story. Review it before trying again.', container);
   }
@@ -77,9 +89,10 @@ async function eligible(db: SupabaseClient, id: string, approval: Approval) {
 }
 
 export async function runStoryPublish(
-  db: SupabaseClient, id: string, approval?: Approval, owner = true,
+  db: SupabaseClient, id: string, approval?: Approval, owner = true, processing: Processing = {},
 ): Promise<StoryPublishInfo> {
-  const deadline = Date.now() + 38_000;
+  // Leave time for the final eligibility check, one publish call and receipt.
+  const deadline = Date.now() + lifetime - 35_000;
   const { data: row, error } = await db.from(drafts)
     .select('status,attempts,export_revision,refresh_requested,ig_publish_token,ig_username,ig_started_at,ig_submit_at,ig_container_id,ig_published_at,ig_tag_failed')
     .eq('id', id).maybeSingle();
@@ -118,35 +131,84 @@ export async function runStoryPublish(
     .is('ig_publish_token', null).is('ig_published_at', null).select('id').maybeSingle();
   if (acquired.error || !acquired.data) return uncertain(username);
 
-  let submitted = false;
   try {
-    const path = id + (media.media_type === 'video' ? '.mp4' : '.jpg');
+    const path = media.media_type === 'video' ?
+      await (processing.videoPath ?? storyVideoPath)(db, id, approval.attempts) : id + '.jpg';
     const signed = await db.storage.from('strava-stories').createSignedUrl(path, 900);
     if (!signed.data?.signedUrl) return release(db, claim, 'Studio couldn’t load the private media.');
-    const container = await createTaggedStory(account.id, media.media_type, signed.data.signedUrl);
-    let status = await storyContainerStatus(container);
-    for (let poll = 0; status === 'IN_PROGRESS' && poll < 9 && Date.now() + 3_000 < deadline; poll++) {
-      await new Promise(resolve => setTimeout(resolve, 3_000));
-      status = await storyContainerStatus(container);
-    }
-    if (status !== 'FINISHED') {
-      return release(db, claim, 'Instagram couldn’t prepare the Story in time. No publish request was sent.');
-    }
-
-    // Recheck the live export and privacy filters after Meta has processed the bytes.
     if (!await eligible(db, id, approval)) return release(db, claim, changed);
-    const marked = await db.from(drafts).update({ ig_container_id: container, ig_submit_at: now() })
-      .eq('id', id).eq('status', 'ready').eq('ig_publish_token', claim.token).is('ig_submit_at', null)
-      .eq('attempts', approval.attempts).eq('export_revision', approval.export_revision)
-      .eq('refresh_requested', false).select('id').maybeSingle();
-    if (marked.error || !marked.data) return release(db, claim, changed);
+    const container = await createTaggedStory(account.id, media.media_type, signed.data.signedUrl);
+    const saved = await db.from(drafts).update({ ig_container_id: container })
+      .eq('id', id).eq('ig_publish_token', claim.token).eq('status', 'ready')
+      .is('ig_container_id', null).is('ig_submit_at', null).select('id').maybeSingle();
+    if (saved.error || !saved.data) return release(db, claim, changed);
 
-    // From here onward a timeout could mean a live Story. Never retry a submission.
-    submitted = true;
-    const receipt = await publishTaggedStory(account.id, container);
-    return await recordPublication(db, claim, receipt);
+    // A GET, refresh, duplicate approval or worker can never start this task.
+    // Only the owner request which acquired the claim can continue its upload.
+    const finish = async (delayed: boolean): Promise<StoryPublishInfo> => {
+      let submitted = false;
+      try {
+        for (let poll = 0; poll < 5; poll++) {
+          if (delayed) {
+            if (Date.now() + 60_000 >= deadline) break;
+            await new Promise(resolve => setTimeout(resolve, 60_000));
+          }
+          if (Date.now() >= deadline) break;
+          const status = await storyContainerStatus(container).catch((e: unknown) => {
+            // A lost status read is safe to repeat. Never repeat media_publish.
+            if (e instanceof StoryGraphError && !e.code) return 'IN_PROGRESS';
+            throw e;
+          });
+          if (status === 'IN_PROGRESS') {
+            // Preserve quick photo posts when only a short processing step remains.
+            if (!delayed && media.media_type === 'image' && poll < 2) {
+              await new Promise(resolve => setTimeout(resolve, 3_000));
+              continue;
+            }
+            if (!delayed && processing.defer) {
+              processing.defer(async () => { await finish(true); });
+              return preparing(username);
+            }
+            delayed = true;
+            continue;
+          }
+          if (status === 'PUBLISHED') return uncertain(username);
+          if (status !== 'FINISHED') {
+            return release(db, claim, status === 'EXPIRED'
+              ? 'The Instagram upload expired. Nothing was posted.'
+              : 'Instagram rejected the Story media before publication. Nothing was posted.');
+          }
+
+          if (delayed) {
+            const current = await getStoryAccount();
+            if (current.id !== account.id || current.username !== username) {
+              return release(db, claim, 'The connected account changed. Nothing was posted.');
+            }
+          }
+          if (!await eligible(db, id, approval)) return release(db, claim, changed);
+          if (Date.now() >= deadline) break;
+          // Atomically bind this approval to this exact actor, account, media
+          // revision and container. A lost response must never replay a submit.
+          const marked = await db.from(drafts).update({ ig_submit_at: now() })
+            .eq('id', id).eq('status', 'ready').eq('ig_publish_token', claim.token)
+            .eq('ig_account_id', account.id).eq('ig_approved_by', approval.actor)
+            .eq('ig_container_id', container).eq('ig_username', username).is('ig_submit_at', null)
+            .eq('attempts', approval.attempts).eq('export_revision', approval.export_revision)
+            .eq('refresh_requested', false).select('id').maybeSingle();
+          if (marked.error || !marked.data) return release(db, claim, changed);
+
+          submitted = true;
+          const receipt = await publishTaggedStory(account.id, container);
+          return await recordPublication(db, claim, receipt);
+        }
+        return release(db, claim, timedOut);
+      } catch (e) {
+        if (submitted) return uncertain(username);
+        return release(db, claim, e instanceof StoryGraphError ? e.message : timedOut);
+      }
+    };
+    return await finish(false);
   } catch (e) {
-    if (submitted) return uncertain(username);
     return release(db, claim, e instanceof StoryGraphError ? e.message : 'No publish request was sent. Check the preview and try again.');
   }
 }

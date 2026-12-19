@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
@@ -11,6 +11,30 @@ import { probeVideo, withTempDir } from './video-preprocess.js';
 
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const ffmpeg = (...args: string[]) => promisify(execFile)(bin, ['-loglevel', 'error', ...args]);
+
+async function assertStoryVideo(file: string, frames: number, withAudio: boolean) {
+  const bytes = await readFile(file);
+  const moov = bytes.indexOf('moov');
+  const mdat = bytes.indexOf('mdat');
+  assert.ok(moov > 0 && moov < mdat);
+  assert.equal(bytes.subarray(moov, mdat).includes('elst'), false, 'Instagram rejects MP4 edit lists');
+  const probe = await probeVideo(file);
+  const streams = probe.raw.streams as Array<{
+    codec_type: string; codec_name: string; pix_fmt: string; has_b_frames: number;
+    avg_frame_rate: string; nb_frames: string; channels: number; sample_rate: string; bit_rate: string;
+  }>;
+  const video = streams.find(s => s.codec_type === 'video')!;
+  assert.deepEqual([video.codec_name, video.pix_fmt, video.has_b_frames, video.avg_frame_rate, Number(video.nb_frames)],
+    ['h264', 'yuv420p', 0, '30/1', frames]);
+  const audio = streams.find(s => s.codec_type === 'audio');
+  assert.equal(!!audio, withAudio);
+  if (audio) {
+    assert.deepEqual([audio.codec_name, audio.channels, audio.sample_rate], ['aac', 2, '48000']);
+    // The encoder targets 128 kbit/s. Silence can reduce average bitrate.
+    assert.ok(Number(audio.bit_rate) > 0 && Number(audio.bit_rate) < 132000);
+  }
+  return probe;
+}
 
 async function overlay(dir: string, color = '#FC5200', opacity = 1) {
   const file = path.join(dir, 'recap.png');
@@ -118,7 +142,7 @@ test('video preserves audio, strips location, clips to 15s and keeps the overlay
       '-f', 'lavfi', '-i', 'sine=frequency=440:duration=16', '-metadata', 'location=+48.86+002.35/',
       '-c:v', 'libx264', '-c:a', 'aac', sourcePath);
     await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video', discipline: 'Cycling' });
-    const result = await probeVideo(outputPath);
+    const result = await assertStoryVideo(outputPath, 450, true);
     assert.deepEqual([result.width, result.height, result.hasAudio, result.latitude], [1080, 1920, true, null]);
     assert.equal(result.durationSeconds, 15);
     assert.ok((await stat(outputPath)).size < 30_000_000);
@@ -131,7 +155,7 @@ test('video preserves audio, strips location, clips to 15s and keeps the overlay
   });
 });
 
-test('silent rotated clips stay short and play upright', async () => {
+test('silent rotated clips hold the last frame to the three-second minimum and play upright', async () => {
   await withTempDir('story-rotate-', async dir => {
     const original = path.join(dir, 'original.mp4');
     const sourcePath = path.join(dir, 'rotated.mp4');
@@ -140,13 +164,28 @@ test('silent rotated clips stay short and play upright', async () => {
       '-c:v', 'libx264', original);
     await ffmpeg('-display_rotation', '-90', '-i', original, '-c', 'copy', sourcePath);
     await renderStravaStory({ sourcePath, outputPath, overlayPath: await overlay(dir), mediaType: 'video', discipline: 'Running' });
-    const result = await probeVideo(outputPath);
-    assert.deepEqual([result.width, result.height, result.hasAudio, result.durationSeconds], [1080, 1920, false, 0.5]);
+    const result = await assertStoryVideo(outputPath, 90, false);
+    assert.deepEqual([result.width, result.height, result.hasAudio, result.durationSeconds], [1080, 1920, false, 3]);
     const frame = path.join(dir, 'frame.png');
-    await ffmpeg('-i', outputPath, '-frames:v', '1', frame);
+    await ffmpeg('-ss', '2.9', '-i', outputPath, '-frames:v', '1', frame);
     const [red, green] = await pixel(frame, 540, 300);
     assert.ok(red > 220 && green < 20);
     assert.ok((await pixel(frame, 16, 1050))[0] > 230);
     assert.ok((await pixel(frame, 6, 1050))[0] < 10);
+  });
+});
+
+test('the three-second minimum uses picture frames even when the audio is longer', async () => {
+  await withTempDir('story-brief-', async dir => {
+    const sourcePath = path.join(dir, 'video.mp4');
+    const outputPath = path.join(dir, 'story.mp4');
+    const overlayPath = await overlay(dir);
+    for (const [seconds, frames] of [[1, 90], [4, 120]]) {
+      await ffmpeg('-y', '-f', 'lavfi', '-i', 'color=black:s=320x180:r=30:d=' + seconds,
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5', '-c:v', 'libx264', '-c:a', 'aac', sourcePath);
+      await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'video', discipline: 'Cycling' });
+      const result = await assertStoryVideo(outputPath, frames, true);
+      assert.equal(result.durationSeconds, frames / 30);
+    }
   });
 });

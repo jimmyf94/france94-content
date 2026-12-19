@@ -21,8 +21,9 @@ function setup(t: TestContext) {
     ig_account_id: null, ig_username: null, ig_container_id: null, ig_submit_at: null,
     ig_media_id: null, ig_published_at: null, ig_tag_failed: null,
   };
-  const ig = { status: 'FINISHED', timeout: false, tagFailed: false, withdrawOnUpload: false };
-  const media = { visible: true };
+  const tasks: Array<() => Promise<void>> = [];
+  const ig = { username: approval.username, status: 'FINISHED', reads: 0, unavailable: false, timeout: false, tagFailed: false, withdrawOnUpload: false };
+  const media = { visible: true, type: 'video' };
   const writes: string[] = [];
   const submissions: unknown[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
@@ -30,12 +31,17 @@ function setup(t: TestContext) {
     if (init.method !== 'GET') writes.push(pathname.split('/').at(-1)!);
     if (host === 'graph.facebook.com') {
       switch (pathname) {
-        case '/v25.0/12345': return Response.json({ id: '12345', username: approval.username });
+        case '/v25.0/12345': return Response.json({ id: '12345', username: ig.username });
         case '/v25.0/12345/content_publishing_limit': return Response.json({ data: [{ quota_usage: 0 }] });
         case '/v25.0/12345/media':
+          assert.deepEqual(JSON.parse(new URLSearchParams(String(init.body)).get('user_tags')!),
+            [{ username: 'france94tri', x: .5, y: .78 }]);
           if (ig.withdrawOnUpload) media.visible = false;
           return Response.json({ id: '67890' });
-        case '/v25.0/67890': return Response.json({ id: '67890', status_code: ig.status });
+        case '/v25.0/67890':
+          ig.reads++;
+          if (ig.unavailable) throw new DOMException('No response', 'TimeoutError');
+          return Response.json({ id: '67890', status_code: ig.status });
         case '/v25.0/12345/media_publish':
           submissions.push(row.ig_submit_at);
           if (ig.timeout) throw new DOMException('No response', 'TimeoutError');
@@ -43,8 +49,9 @@ function setup(t: TestContext) {
       }
     }
     assert.equal(host, 'db.invalid');
-    if (pathname === '/storage/v1/object/sign/strava-stories/' + id + '.mp4') {
-      return Response.json({ signedURL: '/object/sign/strava-stories/' + id + '.mp4?token=short' });
+    const path = media.type === 'video' ? 'instagram/' + id + '-2.mp4' : id + '.jpg';
+    if (pathname === '/storage/v1/object/sign/strava-stories/' + path) {
+      return Response.json({ signedURL: '/object/sign/strava-stories/' + path + '?token=short' });
     }
     // Apply conditional writes atomically so concurrent requests contend for the same row.
     for (const [field, filter] of searchParams) {
@@ -52,15 +59,18 @@ function setup(t: TestContext) {
       if (filter === 'is.null' ? row[field] !== null : filter !== 'eq.' + row[field]) return Response.json([]);
     }
     if (pathname === '/rest/v1/strava_story_matches') {
-      return Response.json(media.visible ? [{ ...row, media_type: 'video' }] : []);
+      return Response.json(media.visible ? [{ ...row, media_type: media.type }] : []);
     }
     assert.equal(pathname, '/rest/v1/strava_story_drafts');
     if (init.method === 'PATCH') Object.assign(row, JSON.parse(String(init.body)));
     return Response.json([row]);
   });
   const db = createClient('https://db.invalid', 'test', { auth: { persistSession: false, autoRefreshToken: false } });
-  const run = (input?: typeof approval, owner = true) => runStoryPublish(db, id, input, owner);
-  return { row, ig, media, writes, submissions, run };
+  const run = (input?: typeof approval, owner = true) => runStoryPublish(db, id, input, owner, {
+    defer: task => { tasks.push(task); },
+    videoPath: async (_, key, n) => 'instagram/' + key + '-' + n + '.mp4',
+  });
+  return { row, ig, media, writes, submissions, run, tasks };
 }
 
 test('checking a ready Story without approval is read-only', async t => {
@@ -115,7 +125,9 @@ test('an ambiguous submit remains locked until a read-only Graph check confirms 
   assert.equal((await run(approval)).state, 'uncertain');
   assert.ok(row.ig_submit_at);
   assert.ok(row.ig_publish_token);
-  assert.equal((await run(approval)).state, 'uncertain');
+  assert.equal((await run(approval)).state, 'publishing');
+  t.mock.method(Date, 'now', () => Date.parse(String(row.ig_submit_at)) + 20_000);
+  assert.equal((await run()).state, 'uncertain');
   ig.status = 'PUBLISHED';
   assert.equal((await run()).state, 'published');
   assert.equal(row.status, 'shared');
@@ -136,3 +148,85 @@ for (const failure of ['processing error', 'withdrawn media']) {
     assert.deepEqual(submissions, []);
   });
 }
+
+function skipMinutes(t: TestContext) {
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => time);
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number) => {
+    assert.equal(ms, 60_000);
+    time += ms;
+    callback();
+  });
+}
+
+test('a photo that needs a few seconds still posts promptly with a native tag', async t => {
+  const { ig, media, run, submissions, tasks } = setup(t);
+  media.type = 'image';
+  ig.status = 'IN_PROGRESS';
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number) => {
+    assert.equal(ms, 3000);
+    ig.status = 'FINISHED';
+    callback();
+  });
+  assert.equal((await run(approval)).state, 'published');
+  assert.equal(ig.reads, 2);
+  assert.equal(tasks.length, 0);
+  assert.equal(submissions.length, 1);
+});
+
+test('a video still processing after the old timeout completes on the same approved upload after the response', async t => {
+  const { ig, row, run, tasks, submissions, writes } = setup(t);
+  skipMinutes(t);
+  ig.status = 'IN_PROGRESS';
+  assert.equal((await run(approval)).state, 'publishing');
+  assert.equal(row.ig_container_id, '67890');
+  assert.equal(row.ig_submit_at, null);
+  assert.equal((await run()).state, 'publishing');
+  assert.equal((await run(approval)).state, 'publishing');
+  assert.equal(tasks.length, 1);
+  assert.equal(ig.reads, 1);
+  assert.deepEqual(submissions, []);
+  ig.status = 'FINISHED';
+  await tasks[0]();
+  assert.equal((await run()).state, 'published');
+  assert.equal(ig.reads, 2);
+  assert.equal(writes.filter(w => w === 'media').length, 1);
+  assert.deepEqual(submissions, [row.ig_submit_at]);
+});
+
+for (const reason of ['account', 'visibility', 'revision', 'actor', 'expired', 'changed claim', 'slow']) {
+  test('deferred Story cannot submit after ' + reason, async t => {
+    const { ig, media, row, run, tasks, submissions } = setup(t);
+    skipMinutes(t);
+    ig.status = 'IN_PROGRESS';
+    assert.equal((await run(approval)).state, 'publishing');
+    if (reason !== 'slow') ig.status = 'FINISHED';
+    if (reason === 'account') ig.username = 'other';
+    if (reason === 'visibility') media.visible = false;
+    if (reason === 'revision') row.attempts = 3;
+    if (reason === 'actor') row.ig_approved_by = 'changed';
+    if (reason === 'expired') ig.status = 'EXPIRED';
+    if (reason === 'changed claim') row.ig_publish_token = 'new-claim';
+    await tasks[0]();
+    assert.deepEqual(submissions, []);
+    assert.equal(row.ig_submit_at, null);
+    assert.equal(row.ig_publish_token, reason === 'changed claim' ? 'new-claim' : null);
+    if (reason === 'slow') assert.equal(ig.reads, 5);
+  });
+}
+
+test('a transient status error can recover, while a lost submit response never retries', async t => {
+  const { ig, row, run, tasks, submissions } = setup(t);
+  skipMinutes(t);
+  ig.unavailable = true;
+  assert.equal((await run(approval)).state, 'publishing');
+  ig.unavailable = false;
+  ig.timeout = true;
+  await tasks[0]();
+  assert.ok(row.ig_submit_at);
+  ig.status = 'PUBLISHED';
+  assert.equal((await run()).state, 'published');
+  assert.equal((await run(approval)).state, 'published');
+  assert.equal(tasks.length, 1);
+  assert.equal(submissions.length, 1);
+});

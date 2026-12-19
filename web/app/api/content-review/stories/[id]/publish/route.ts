@@ -1,4 +1,4 @@
-import { type NextRequest, NextResponse } from 'next/server';
+import { after, type NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
 import { isEmailAllowlisted } from '@/lib/auth-allowlist';
@@ -10,7 +10,7 @@ import { getSupabaseServiceRole } from '@/lib/supabase-server';
 import { createSupabaseMiddlewareClient } from '@/lib/supabase-ssr';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 type Context = { params: Promise<{ id: string }> };
 const confirmation = z.object({
@@ -47,7 +47,7 @@ async function handle(req: NextRequest, { params }: Context, submit: boolean) {
 
   try {
     const info = await runStoryPublish(getSupabaseServiceRole(), id,
-      approval && { ...approval, actor: user.id }, owner);
+      approval && { ...approval, actor: user.id }, owner, { defer: after });
     return storyResponse(info);
   } catch {
     // Includes storage and database outages. Do not treat lost responses as safe to retry.

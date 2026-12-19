@@ -104,7 +104,9 @@ export async function createTaggedStory(
   const result = await graph(env, `${env.id}/media`, {
     media_type: 'STORIES',
     [mediaType === 'image' ? 'image_url' : 'video_url']: signedUrl,
-    user_tags: JSON.stringify([{ username: taggedUser }]),
+    // Position the native mention below the recap (ends at y=1380/1920)
+    // and above the Instagram reply controls. Both Story formats support x/y.
+    user_tags: JSON.stringify([{ username: taggedUser, x: .5, y: .78 }]),
   });
   return graphId(result.id);
 }

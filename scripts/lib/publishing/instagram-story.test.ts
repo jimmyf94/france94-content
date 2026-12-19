@@ -82,7 +82,7 @@ for (const type of ['image', 'video'] as const) {
     assert.deepEqual(Object.fromEntries(await request.formData()), {
       media_type: 'STORIES',
       [`${type}_url`]: media,
-      user_tags: '[{"username":"france94tri"}]',
+      user_tags: '[{"username":"france94tri","x":0.5,"y":0.78}]',
     });
   });
 }
