@@ -41,14 +41,16 @@ export async function POST(request: Request) {
   // Private format check for pending videos from older renderers. Only the
   // service ticket can warm the cache. Never sign a URL, tag or post to Meta.
   if (request.headers.get('x-inbox-check') === 'story-videos') {
-    const { storyVideoPath } = await import('../../../../lib/story-video');
+    const { storyVideoPath, StoryVideoError } = await import('../../../../lib/story-video');
     const current = await db.from('strava_story_matches').select('id,attempts')
       .eq('status', 'ready').eq('refresh_requested', false).eq('media_type', 'video')
       .order('activity_date', { ascending: false }).limit(2);
     if (current.error) return failed('Could not check pending videos');
     const prepared = await Promise.allSettled(current.data.map(v => storyVideoPath(db, v.id, v.attempts)));
     const ready = prepared.filter(v => v.status === 'fulfilled').length;
-    return Response.json({ checked: prepared.length, ready }, { headers: { 'Cache-Control': 'private, no-store' } });
+    const failures = prepared.flatMap(v => v.status === 'fulfilled' ? []
+      : [v.reason instanceof StoryVideoError ? v.reason.step : 'unknown']);
+    return Response.json({ checked: prepared.length, ready, failures }, { headers: { 'Cache-Control': 'private, no-store' } });
   }
 
   // One-off catalogue comparison for the latest review. Same single-use

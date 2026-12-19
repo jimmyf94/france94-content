@@ -11,34 +11,54 @@ import { isStoryId } from './strava-stories';
 const limit = 30 * 1024 * 1024;
 const run = promisify(execFile);
 
-// Both generations of the Studio renderer export 30 fps. Count picture
-// packets without decoding them so longer audio cannot hide a short video.
+// These are our own fast-start, unfragmented MP4s, capped at 30 MiB.
+// Read the video sample count directly. FFmpeg's progress output for a
+// stream copy varies by binary, and audio length can exceed picture length.
+function boxes(bytes: Buffer, type: string) {
+  const found: Buffer[] = [];
+  for (let cursor = 0; cursor + 8 <= bytes.length;) {
+    const size = bytes.readUInt32BE(cursor);
+    if (size < 8 || size > bytes.length - cursor) throw new Error('Invalid MP4 box');
+    if (bytes.toString('ascii', cursor + 4, cursor + 8) === type) {
+      found.push(bytes.subarray(cursor + 8, cursor + size));
+    }
+    cursor += size;
+  }
+  return found;
+}
+
+function inspect(bytes: Buffer) {
+  const [moov] = boxes(bytes, 'moov');
+  const [mdat] = boxes(bytes, 'mdat');
+  if (!moov || !mdat?.length) throw new Error('Missing media');
+  const tracks = boxes(moov, 'trak');
+  const picture = tracks.flatMap(t => boxes(t, 'mdia')).find(m =>
+    boxes(m, 'hdlr')[0]?.toString('ascii', 8, 12) === 'vide');
+  if (!picture) throw new Error('No picture');
+  const frames = ['minf', 'stbl', 'stsz'].reduce((b, type) => boxes(b, type)[0], picture).readUInt32BE(8);
+  if (!frames || frames > 450) throw new Error('Invalid Studio video length');
+  return { frames, ready: moov.byteOffset < mdat.byteOffset && !tracks.some(t => boxes(t, 'edts').length) };
+}
+
+type Step = 'cache' | 'download' | 'inspect' | 'encode' | 'verify' | 'upload';
+export class StoryVideoError extends Error {
+  constructor(readonly step: Step) { super('Could not prepare Story video for Instagram'); }
+}
+
 async function normalize(bytes: Buffer) {
+  const { frames, ready } = inspect(bytes);
+  const short = frames < 90;
+  if (!short && ready) return null;
   const dir = await mkdtemp(join(tmpdir(), 'f94-story-'));
   try {
     const input = join(dir, 'source.mp4');
     const output = join(dir, 'instagram.mp4');
     await writeFile(input, bytes);
     const ffmpeg = process.env.FFMPEG_PATH?.trim() || ffmpegStatic || 'ffmpeg';
-    const flags = [
-      '-nostdin', '-loglevel', 'error', '-xerror', '-abort_on', 'empty_output_stream',
-      '-nostats', '-progress', 'pipe:1', '-protocol_whitelist', 'file', '-f', 'mov',
+    await run(ffmpeg, [
+      '-nostdin', '-loglevel', 'error', '-xerror', '-protocol_whitelist', 'file', '-f', 'mov',
       '-i', input, '-map', '0:V:0', '-sn', '-dn',
-    ];
-    const count = (log: string) => Number(Array.from(log.matchAll(/^frame=(\d+)/gm)).at(-1)?.[1]);
-    const check = await run(ffmpeg, [...flags, '-c:v', 'copy', '-f', 'null', '-'],
-      { timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
-    const frames = count(check.stdout);
-    if (!(frames > 0 && frames <= 450)) throw new Error('Invalid Studio video length');
-    const short = frames < 90;
-    // The old renderer emitted edit lists and 160k AAC. The new one already
-    // renders without edit lists and uses 128k AAC. Leave its bytes alone.
-    const mdat = bytes.indexOf('mdat');
-    const moov = bytes.indexOf('moov');
-    if (!short && moov > 0 && moov < mdat && !bytes.subarray(moov, mdat).includes('elst')) return null;
-
-    const result = await run(ffmpeg, [
-      ...flags, '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
+      '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
       ...(short ? [
         '-vf', 'fps=30:start_time=0,tpad=stop_mode=clone:stop=90,trim=end_frame=90',
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '18',
@@ -49,8 +69,13 @@ async function normalize(bytes: Buffer) {
       '-use_editlist', '0', '-movflags', '+faststart', output,
     ], { timeout: 20_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
     const { size } = await stat(output);
-    if (!size || size > limit || count(result.stdout) !== Math.max(frames, 90)) throw new Error('Incomplete Story');
-    return await readFile(output);
+    if (!size || size > limit) throw new StoryVideoError('verify');
+    const result = await readFile(output);
+    const video = inspect(result);
+    if (!video.ready || video.frames !== Math.max(frames, 90)) throw new StoryVideoError('verify');
+    return result;
+  } catch (e) {
+    throw e instanceof StoryVideoError ? e : new StoryVideoError('encode');
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -63,16 +88,20 @@ export async function storyVideoPath(db: SupabaseClient, id: string, attempts: n
   const original = id + '.mp4';
   const path = 'instagram/' + id + '-' + attempts + '.mp4';
   const bucket = db.storage.from('strava-stories');
+  let step: Step = 'cache';
   try {
     if ((await bucket.exists(path)).data) return path;
+    step = 'download';
     const { data, error } = await bucket.download(original, {}, { cache: 'no-store', signal: AbortSignal.timeout(20_000) });
     if (error || !data?.size || data.size > limit) throw new Error();
+    step = 'inspect';
     const video = await normalize(Buffer.from(await data.arrayBuffer()));
     if (!video) return original;
+    step = 'upload';
     const upload = await bucket.upload(path, video, { upsert: false, contentType: 'video/mp4', cacheControl: '0' });
     if (upload.error && !(await bucket.exists(path)).data) throw upload.error;
     return path;
-  } catch {
-    throw new Error('Could not prepare Story video for Instagram');
+  } catch (e) {
+    throw e instanceof StoryVideoError ? e : new StoryVideoError(step);
   }
 }
