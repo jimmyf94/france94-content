@@ -32,6 +32,19 @@ const video = (id: string, text = ''): WeeklyVideo => ({
   shot_day: '2026-12-09', visual_summary: text,
 });
 
+test('a manual recut changes footage or offsets while retaining the beat and deterministic retries', () => {
+  for (const sources of [[video('a')], [video('a'), video('b'), video('c')]]) {
+    const original = videoPlan(sources, [], 15);
+    const next = videoPlan(sources, [], 15, 1);
+    assert.deepEqual(next, videoPlan(sources, [], 15, 1));
+    assert.notDeepEqual(next.shots, original.shots);
+    assert.notDeepEqual(next.shots, videoPlan(sources, [], 15, 2).shots);
+    assert.equal(next.musicStart, original.musicStart);
+    assert.equal(next.frames, original.frames);
+    assert.ok(next.shots.every(s => s.offset >= 0 && s.offset + s.frames / 30 * s.speed <= s.video.duration_seconds));
+  }
+});
+
 test('beat cuts vary in speed and length without crossing scene boundaries or repeating frames', () => {
   const sources = [video('a','sprint'),video('b'),video('c'),video('d','Strava graphic'), video('a')];
   const clips = [

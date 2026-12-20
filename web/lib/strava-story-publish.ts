@@ -81,7 +81,7 @@ async function reconcile(db: SupabaseClient, claim: Claim, started: string, subm
 }
 
 async function eligible(db: SupabaseClient, id: string, approval: Approval) {
-  const { data, error } = await db.from('strava_story_matches').select('id,media_type')
+  const { data, error } = await db.from('strava_story_matches').select('id,media_type,media_id')
     .eq('id', id).eq('status', 'ready').eq('attempts', approval.attempts)
     .eq('export_revision', approval.export_revision).eq('refresh_requested', false).maybeSingle();
   if (error) throw error;
@@ -132,8 +132,9 @@ export async function runStoryPublish(
   if (acquired.error || !acquired.data) return uncertain(username);
 
   try {
+    const mediaId = media.media_id ?? id;
     const path = media.media_type === 'video' ?
-      await (processing.videoPath ?? storyVideoPath)(db, id, approval.attempts) : id + '.jpg';
+      await (processing.videoPath ?? storyVideoPath)(db, mediaId, approval.attempts) : mediaId + '.jpg';
     const signed = await db.storage.from('strava-stories').createSignedUrl(path, 900);
     if (!signed.data?.signedUrl) return release(db, claim, 'Studio couldn’t load the private media.');
     if (!await eligible(db, id, approval)) return release(db, claim, changed);

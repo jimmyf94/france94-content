@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
+import { StoryOptions } from './StoryOptions';
 import type { StoryDraft, StoryPublishInfo } from '@/lib/strava-stories';
 
 // A timeout can happen after Instagram accepts a Story. Only a status check is safe then.
@@ -140,6 +141,7 @@ export function StoryActions({ item, onUpdate, previewReady, children }: {
         <>
           {info.state === 'failed' && <p role="alert" className="mb-3 text-sm text-[var(--warn)]">{info.message || 'Instagram couldn’t publish this Story.'}</p>}
           {info.state === 'unavailable' && info.message && <p className="mb-3 text-sm text-[var(--muted)]">{info.message}</p>}
+          <StoryOptions item={item} onUpdate={onUpdate}/>
           {direct && (
             <section className="mb-4 border-b border-[var(--border)] pb-4">
               <h2 className="break-all font-semibold">Publish now to @{target}</h2>

@@ -26,12 +26,13 @@ create table public.content_assets (
   metadata_raw jsonb, capture_time timestamptz, activity text default 'bike', quality_score numeric,
   status text default 'processed', analysis_status text default 'complete', candidate_eligibility text default 'eligible',
   hard_locked boolean, publish_recommendation text, usage_status text, reuse_allowed_after timestamptz,
-  video_width int, video_height int
+  video_width int, video_height int, manually_marked_stale_at timestamptz, needs_full_video_review boolean, checksum text, duration_seconds numeric
 );
 grant select on all tables in schema public to service_role;
 \ir ../migrations/20261217090000_strava_story_drafts.sql
 \ir ../migrations/20261217093200_strava_story_orange.sql
 \ir ../migrations/20261217095000_strava_story_publish.sql
+\ir ../migrations/20261220152000_story_options.sql
 
 -- Substitute only the private folder fingerprint inside this transaction.
 do $$ begin
@@ -97,6 +98,51 @@ do $$ begin
   exception when unique_violation then null;
   end;
 end $$;
+savepoint before_change;
+do $$ declare draft strava_story_drafts; alt uuid; token uuid; fingerprint text; begin
+  select * into draft from strava_story_drafts;
+  assert (select array_agg(drive_file_id order by position)=array['best','closer','off-session'] from strava_story_options);
+  assert not has_table_privilege('authenticated','public.strava_story_options','select');
+  assert not has_function_privilege('anon','public.request_story_render(uuid,int,uuid,uuid,text,uuid)','execute');
+  select asset_id into alt from strava_story_options where position=2;
+  assert not request_story_render(draft.id,10,draft.export_revision,alt);
+  assert not request_story_render(draft.id,0,draft.export_revision,(select id from content_assets where drive_file_id='locked'));
+  update strava_story_drafts set ig_publish_token=gen_random_uuid();
+  assert not request_story_render(draft.id,0,draft.export_revision,alt);
+  update strava_story_drafts set ig_publish_token=null;
+  select source_key into fingerprint from strava_story_options where asset_id=alt;
+  token:=claim_story_preview(draft.id,alt,fingerprint);
+  assert token is not null;
+  assert claim_story_preview(draft.id,alt,fingerprint) is null;
+  assert not request_story_render(draft.id,0,draft.export_revision,alt,'select',token);
+  update strava_story_previews set ready=true where render_id=token;
+  assert not request_story_render(draft.id,0,draft.export_revision,alt,'select',gen_random_uuid());
+  assert request_story_render(draft.id,0,draft.export_revision,alt,'select',token);
+  assert (select media_id=token and attempts=1 and not refresh_requested from strava_story_matches);
+  assert (select preview_id=draft.id from strava_story_options where asset_id=draft.asset_id);
+  assert request_story_render(draft.id,1,draft.export_revision,draft.asset_id,'select',draft.id);
+  assert (select media_id=draft.id and attempts=2 and drive_file_id='best' from strava_story_matches);
+  assert request_story_render(draft.id,2,draft.export_revision,alt,'select',token);
+  assert request_story_render(draft.id,3,draft.export_revision,alt);
+  assert not request_story_render(draft.id,3,draft.export_revision,alt);
+  assert (select due and refresh_requested and drive_file_id='closer' from strava_story_matches);
+end $$;
+rollback to before_change;
+savepoint older;
+reset role;
+update strava_activities set start_date=start_date-interval '72 hours';
+update content_assets set capture_time=capture_time-interval '72 hours' where media_type='video';
+set local role service_role;
+do $$ declare draft strava_story_drafts; begin
+  select * into draft from strava_story_drafts;
+  assert exists (select from strava_story_options where not selected and not preparing);
+  assert not exists(select from strava_story_options where due);
+  assert request_story_render(draft.id,0,draft.export_revision,draft.asset_id,'prepare');
+  assert exists(select from strava_story_options where due);
+  assert request_story_render(draft.id,0,draft.export_revision,draft.asset_id);
+  assert (select due and clip_variant=1 from strava_story_matches);
+end $$;
+rollback to older;
 savepoint before_publish;
 do $$ declare attempt uuid := gen_random_uuid(); begin
   update strava_story_drafts set ig_publish_token=attempt,ig_started_at=now()

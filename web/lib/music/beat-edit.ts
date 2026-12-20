@@ -90,7 +90,7 @@ export async function planBeatEdit(reel: Reel, audioId: string, cueMs?: number) 
         !Number.isSafeInteger(reel.attempts) || reel.attempts < 1) throw new Error();
     original = weeklyCuts(frames);
   } catch {
-    throw new MusicError('invalid', 'Choose a current video-only weekly Reel with the Classic recap.');
+    throw new MusicError('invalid', 'Choose a current video-only weekly Reel with a weekly recap.');
   }
   const track = await getInstagramAudio(audioId);
   if (!track.previewUrl) throw new MusicError('invalid', 'Choose a track with a playable Studio preview.');

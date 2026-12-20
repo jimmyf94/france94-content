@@ -12,29 +12,34 @@ const WIDTH = 1080;
 const HEIGHT = 1920;
 // Keep a small gutter on each side when a wide stats strip reaches the frame limit.
 const MAX_OVERLAY_WIDTH = WIDTH - 2 * 12;
+// Transparent padding is trimmed below. Keep the virtual ride grid inside the middle 70%.
+const VIRTUAL_RIDE_WIDTH = Math.round(WIDTH * 0.7);
 // Leave space below the recap for native stickers, above Instagram's own controls.
 const RECAP_BOTTOM = 1380;
 const run = promisify(execFile);
 
 type StoryInputs = {
   sourcePath: string;
+  clipVariant?: number;
   overlayPath: string;
   outputPath: string;
   mediaType: 'image' | 'video';
   discipline: string;
+  sportType?: string | null;
   recolor?: 'white' | 'orange';
 };
 
 /** One transparent layer shared by the photo and video renderers. */
-async function storyLayer({ overlayPath, discipline, recolor }: StoryInputs): Promise<Buffer> {
+async function storyLayer({ overlayPath, discipline, sportType, recolor }: StoryInputs): Promise<Buffer> {
   const png = sharp(overlayPath, { limitInputPixels: 4096 * 4096 });
   const meta = await png.metadata();
   if (meta.format !== 'png' || !meta.hasAlpha) throw new Error('Expected a transparent recap PNG');
 
   const scale = discipline === 'Cycling' || discipline === 'Running' ? 1.15 ** 2 : 1;
+  const maxWidth = sportType === 'VirtualRide' ? VIRTUAL_RIDE_WIDTH : MAX_OVERLAY_WIDTH;
   const { data, info } = await png
     .trim({ background: '#00000000', threshold: 1, lineArt: true })
-    .resize(Math.min(MAX_OVERLAY_WIDTH, Math.round(900 * scale)), Math.round(800 * scale), { fit: 'inside' })
+    .resize(Math.min(maxWidth, Math.round(900 * scale)), Math.round(800 * scale), { fit: 'inside' })
     .toColourspace('srgb')
     .ensureAlpha()
     .raw()
@@ -63,6 +68,10 @@ async function storyLayer({ overlayPath, discipline, recolor }: StoryInputs): Pr
     .toBuffer();
 }
 
+export function storyClipOffset(seconds: number | null, variant = 0) {
+  return Math.max(0, (seconds ?? 0) - 15) * ((variant % 3) / 2);
+}
+
 export async function renderStravaStory(opts: StoryInputs): Promise<void> {
   const layer = await storyLayer(opts);
   if (opts.mediaType === 'image') {
@@ -76,6 +85,8 @@ export async function renderStravaStory(opts: StoryInputs): Promise<void> {
   }
 
   const probe = await probeVideo(opts.sourcePath);
+  // Cycle through the beginning, middle and end of longer clips.
+  const offset = storyClipOffset(probe.durationSeconds, opts.clipVariant);
   const streams = probe.raw.streams as Array<{ codec_type: string; color_transfer?: string }>;
   const transfer = streams.find(s => s.codec_type === 'video')?.color_transfer;
   // Tone-map HDR phone footage before applying the SDR artwork.
@@ -98,7 +109,8 @@ export async function renderStravaStory(opts: StoryInputs): Promise<void> {
     const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
     await run(bin, [
       '-nostdin', '-y', '-loglevel', 'error', '-abort_on', 'empty_output_stream',
-      '-protocol_whitelist', 'file', '-t', '15', '-i', path.resolve(opts.sourcePath), '-i', layerPath,
+      '-protocol_whitelist', 'file', ...(offset > 0 ? ['-ss', String(offset)] : []),
+      '-t', '15', '-i', path.resolve(opts.sourcePath), '-i', layerPath,
       '-filter_complex', transform, '-map', '[out]', '-map_metadata', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '18',
       '-maxrate', '12M', '-bufsize', '18M', '-r', '30', '-g', '60', '-bf', '0', '-x264-params', 'open-gop=0',

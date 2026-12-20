@@ -42,11 +42,11 @@ export async function POST(request: Request) {
   // service ticket can warm the cache. Never sign a URL, tag or post to Meta.
   if (request.headers.get('x-inbox-check') === 'story-videos') {
     const { storyVideoPath, StoryVideoError } = await import('../../../../lib/story-video');
-    const current = await db.from('strava_story_matches').select('id,attempts')
+    const current = await db.from('strava_story_matches').select('id,attempts,media_id')
       .eq('status', 'ready').eq('refresh_requested', false).eq('media_type', 'video')
       .order('activity_date', { ascending: false }).limit(2);
     if (current.error) return failed('Could not check pending videos');
-    const prepared = await Promise.allSettled(current.data.map(v => storyVideoPath(db, v.id, v.attempts)));
+    const prepared = await Promise.allSettled(current.data.map(v => storyVideoPath(db, v.media_id ?? v.id, v.attempts)));
     const ready = prepared.filter(v => v.status === 'fulfilled').length;
     const failures = prepared.flatMap(v => v.status === 'fulfilled' ? []
       : [v.reason instanceof StoryVideoError ? v.reason.step : 'unknown']);
@@ -121,15 +121,15 @@ export async function POST(request: Request) {
       const { data: due, error: checkError } = await db.from('strava_story_matches')
         .select('activity_id').eq('due', true).limit(1);
       if (checkError) return failed('Could not check Story matches');
-      if (due?.length) {
+      const previews = !due?.length && await db.from('strava_story_options').select('id').eq('due', true).limit(1);
+      if (due?.length || (previews && previews.data?.length)) {
         const job = await dispatchGithubWorkflow('strava-stories.yml').catch(() => null);
         if (!job?.ok) return failed('Could not dispatch Story preparation');
         if ((await record('stories_dispatched_at')).error) return failed('Could not save Story dispatch time');
         return Response.json({ result: 'stories' }, { status: 202 });
       }
     }
-    // The database selects just the latest Sunday after 19:10 Europe/Paris
-    // and waits for a complete Stack export and eligible media from that week.
+    // Scheduled Sunday recaps and explicit recuts require a complete export and eligible footage.
     const lastWeekly = Date.parse(poll.weekly_reels_dispatched_at);
     if ('weekly_reels_dispatched_at' in poll && (!lastWeekly || now - lastWeekly >= 15 * 60_000)) {
       const due = await db.from('weekly_reel_queue').select('week_start').limit(1);

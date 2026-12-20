@@ -17,19 +17,21 @@ export type StoryMatch = {
   root_id: string; folder_id: string; overlay_id: string; filename: string;
   asset_id: string; drive_file_id: string; media_type: 'image' | 'video';
   id: string | null; status: 'rendering' | 'ready' | null; attempts: number | null;
+  media_id?: string; clip_variant?: number;
   discipline: string; distance_m: number | null; refresh_requested: boolean;
 };
 
 const drafts = 'strava_story_drafts';
 const matches = 'strava_story_matches';
 
-export function storyRecolor({ discipline, filename }: Pick<StoryMatch, 'discipline' | 'filename'>) {
-  const color = discipline === 'Swimming' ? 'white' : 'orange';
+export function storyRecolor({ discipline, filename, sport_type }: Pick<StorySource, 'discipline' | 'filename' | 'sport_type'>) {
+  const white = discipline === 'Swimming' || sport_type === 'VirtualRide';
+  const color = white ? 'white' : 'orange';
   return filename.endsWith('_' + color + '.png') ? undefined : color;
 }
 
 export type StorySource = Pick<StoryMatch, 'root_id' | 'folder_id' | 'overlay_id' | 'filename' |
-  'discipline' | 'drive_file_id' | 'media_type' | 'asset_id'>;
+  'discipline' | 'drive_file_id' | 'media_type' | 'asset_id'> & { sport_type: string | null; clip_variant?: number };
 
 export async function renderStoryFromDrive(drive: drive_v3.Drive, match: StorySource): Promise<Buffer> {
   const metadata = async (fileId: string) => (await drive.files.get({
@@ -47,8 +49,8 @@ export async function renderStoryFromDrive(drive: drive_v3.Drive, match: StorySo
     await writeFile(overlayPath, await fetchDriveFileMedia(drive, match.overlay_id, 10 * 1024 * 1024));
     await writeFile(sourcePath, await fetchDriveFileMedia(drive, match.drive_file_id, maxAnalysisFileBytes()));
     await renderStravaStory({
-      sourcePath, overlayPath, outputPath, mediaType: match.media_type,
-      discipline: match.discipline, recolor: storyRecolor(match),
+      sourcePath, overlayPath, outputPath, mediaType: match.media_type, clipVariant: match.clip_variant,
+      discipline: match.discipline, sportType: match.sport_type, recolor: storyRecolor(match),
     });
     return readFile(outputPath);
   });
@@ -66,6 +68,7 @@ async function claim(db: SupabaseClient, row: StoryMatch) {
   const query = row.id ?
     db.from(drafts).update({ ...lease, status: row.status, export_revision: row.export_revision })
       .eq('id', row.id).eq('attempts', row.attempts!).in('status', ['rendering', 'ready'])
+      .eq('asset_id',row.asset_id).eq('refresh_requested',row.refresh_requested)
       .is('ig_publish_token', null).is('ig_published_at', null)
       .lte('next_attempt_at', new Date().toISOString()) :
     db.from(drafts).insert({
@@ -77,7 +80,7 @@ async function claim(db: SupabaseClient, row: StoryMatch) {
   return data && { id: data.id as string, attempt };
 }
 
-export async function prepareStories(db: SupabaseClient, compose: (row: StoryMatch) => Promise<Buffer>) {
+export async function prepareStories(db: SupabaseClient, compose: (row: StoryMatch & StorySource) => Promise<Buffer>) {
   const { data, error } = await db.from(matches).select('*').eq('due', true)
     .order('activity_id', { ascending: false }).limit(6);
   if (error) throw error;
@@ -89,11 +92,21 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
       if (!lease) continue;
       const { id, attempt } = lease;
       if (row.status !== 'ready' || row.refresh_requested) {
+        // The match groups all rides under Cycling. A stats-only file can also
+        // belong to an outdoor ride, so use the matched Strava export itself.
+        let sport_type: string | null = null;
+        if (row.discipline === 'Cycling') {
+          step = 'check cycling activity';
+          const activity = await db.from('workout_overlay_gallery').select('sport_type')
+            .eq('id', row.activity_id).eq('revision', row.export_revision).single();
+          if (activity.error || !activity.data?.sport_type) throw new Error('Cycling export unavailable');
+          sport_type = activity.data.sport_type;
+        }
         step = 'compose';
-        const bytes = await compose(row);
+        const bytes = await compose({ ...row, sport_type });
         const video = row.media_type === 'video';
         step = 'upload';
-        const upload = await db.storage.from('strava-stories').upload(id + (video ? '.mp4' : '.jpg'), bytes, {
+        const upload = await db.storage.from('strava-stories').upload((row.media_id ?? id) + (video ? '.mp4' : '.jpg'), bytes, {
           contentType: video ? 'video/mp4' : 'image/jpeg', upsert: true, cacheControl: '0',
         });
         if (upload.error) throw upload.error;
@@ -101,7 +114,8 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
         // live until upload succeeds, then notify once for the new version.
         const saved = await db.from(drafts).update({
           status: 'ready', ...(row.refresh_requested ? { refresh_requested: false, notified_at: null } : {}),
-        }).eq('id', id).eq('attempts', attempt).eq('status', row.status ?? 'rendering').select('id').single();
+        }).eq('id', id).eq('attempts', attempt).eq('asset_id', row.asset_id)
+          .is('ig_publish_token',null).is('ig_published_at',null).eq('status', row.status ?? 'rendering').select('id').single();
         if (saved.error) throw saved.error;
         result.rendered++;
       }
@@ -133,14 +147,59 @@ export async function prepareStories(db: SupabaseClient, compose: (row: StoryMat
   return result;
 }
 
+// Compare at most two additional finished Stories per run. These jobs never
+// change the draft, post to Instagram, or trigger a second notification.
+export async function prepareStoryPreviews(db: SupabaseClient, compose: (row: StorySource) => Promise<Buffer>) {
+  const options = 'strava_story_options';
+  const { data, error } = await db.from(options).select('*').eq('due', true)
+    .order('position').order('id').limit(2);
+  if (error) throw error;
+  const result = { rendered: 0, failed: 0 };
+  for (const row of data) {
+    try {
+      const lease = await db.rpc('claim_story_preview', {
+        p_id: row.id, p_asset: row.asset_id, p_key: row.source_key,
+      });
+      if (lease.error) throw lease.error;
+      if (!lease.data) continue;
+      const bytes = await compose(row);
+      const current = await db.from(options).select('id').eq('selected', false)
+        .eq('id', row.id).eq('asset_id', row.asset_id).eq('source_key', row.source_key).maybeSingle();
+      if (current.error) throw current.error;
+      if (!current.data) continue;
+
+      const video = row.media_type === 'video';
+      const path = lease.data + (video ? '.mp4' : '.jpg');
+      const bucket = db.storage.from('strava-stories');
+      const upload = await bucket.upload(path, bytes, {
+        contentType: video ? 'video/mp4' : 'image/jpeg', upsert: true, cacheControl: '0',
+      });
+      if (upload.error) throw upload.error;
+      const saved = await db.from('strava_story_previews').update({ ready: true })
+        .eq('draft_id', row.id).eq('asset_id', row.asset_id).eq('source_key', row.source_key)
+        .eq('render_id', lease.data).select('render_id').maybeSingle();
+      if (saved.error) throw saved.error;
+      if (saved.data) result.rendered++;
+      else await bucket.remove([path]);
+    } catch {
+      console.warn('Could not prepare an alternate Story.');
+      result.failed++;
+    }
+  }
+  return result;
+}
+
 async function main() {
   const db = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
   let drive: drive_v3.Drive | undefined;
-  const result = await prepareStories(db, async row => renderStoryFromDrive(drive ??= await getDriveClient(), row));
+  const compose = async (row: StorySource) => renderStoryFromDrive(drive ??= await getDriveClient(), row);
+  const result = await prepareStories(db, compose);
   console.log('Story drafts:', result);
-  if (result.failed) process.exitCode = 1;
+  const previews = await prepareStoryPreviews(db, compose);
+  console.log('Alternate Stories:', previews);
+  if (result.failed || previews.failed) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

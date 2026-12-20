@@ -274,6 +274,8 @@ end $$;
 
 -- Upgrade a reviewed Story draft in place, then exercise the raw video queue.
 \ir ../migrations/20261217164000_weekly_video_cuts.sql
+alter table public.weekly_reel_drafts add column music_claim uuid, add column music_media_id text;
+\ir ../migrations/20261220153000_weekly_grid_remix.sql
 do $$ declare rel regclass; begin
   for rel in select oid from pg_class where relnamespace='public'::regnamespace
     and relname like 'weekly_reel_%' and relkind in ('r','v')
@@ -282,8 +284,8 @@ do $$ declare rel regclass; begin
     assert not has_table_privilege('authenticated',rel,'select,insert,update,delete');
     assert has_table_privilege('service_role',rel,'select');
   end loop;
-  execute 'create or replace view weekly_reel_animations with (security_invoker=true) as ' ||
-    regexp_replace(pg_get_viewdef('weekly_reel_animations'), '[a-f0-9]{64}',
+  execute 'create or replace view weekly_reel_available_animations with (security_invoker=true) as ' ||
+    regexp_replace(pg_get_viewdef('weekly_reel_available_animations'), '[a-f0-9]{64}',
       encode(sha256(convert_to('fixture-parent','UTF8')), 'hex'));
   execute 'create or replace view weekly_reel_queue with (security_invoker=true) as ' ||
     replace(pg_get_viewdef('weekly_reel_queue'), 'now()', 'current_setting(''fixture.at'')::timestamptz');
@@ -351,6 +353,27 @@ do $$ declare t timestamptz:=current_setting('fixture.at'); begin
   assert not exists(select from weekly_reel_queue), 'notification delivered once';
 end $$;
 reset role;
+
+savepoint grid_rerender;
+update workout_week_exports set drive=jsonb_set(drive,
+  '{files,S13_2026-03-23_2026-03-29_bilan_grid_motion_white.webm}','"grid"') where week_start='2026-03-23';
+do $$ declare draft weekly_reel_drafts; begin
+  select * into draft from weekly_reel_drafts;
+  assert exists(select from weekly_reel_reviews), 'retain current Classic review';
+  assert (select recap_id='grid' from weekly_reel_queue), 'prefer the grid';
+  assert not has_function_privilege('authenticated','public.request_weekly_remix(uuid,int)','execute');
+  assert not request_weekly_remix(draft.id,draft.attempts+1);
+  update weekly_reel_drafts set music_claim=gen_random_uuid();
+  assert not request_weekly_remix(draft.id,draft.attempts);
+  update weekly_reel_drafts set music_claim=null,status='shared';
+  assert not request_weekly_remix(draft.id,draft.attempts);
+  update weekly_reel_drafts set status='ready';
+  assert request_weekly_remix(draft.id,draft.attempts);
+  assert not request_weekly_remix(draft.id,draft.attempts);
+  perform set_config('fixture.at',(now()+interval '10 weeks')::text,true);
+  assert exists(select from weekly_reel_queue where remix=1 and not notice_only and recap_id='grid'), 'manual edits outside the automatic window';
+end $$;
+rollback to grid_rerender;
 
 do $$ begin
   update content_assets set checksum='changed' where drive_file_id='midweek';

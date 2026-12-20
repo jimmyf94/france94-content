@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createClient } from '@supabase/supabase-js';
 
-import { prepareStories, storyRecolor, type StoryMatch } from './prepare-strava-stories.js';
+import { prepareStories, prepareStoryPreviews, storyRecolor, type StoryMatch } from './prepare-strava-stories.js';
 
-test('swim overlays stay white, bike and run use orange, regardless of available variants', () => {
+test('virtual rides and swims use white while outdoor rides and runs use orange in either layout', () => {
   for (const layout of ['stats', 'recap']) {
-    const ink = (discipline: string, color: string) =>
-      storyRecolor({ discipline, filename: 'workout_' + layout + '_' + color + '.png' });
+    const ink = (discipline: string, color: string, sport_type: string | null = null) =>
+      storyRecolor({ discipline, sport_type, filename: 'workout_' + layout + '_' + color + '.png' });
+    assert.equal(ink('Cycling', 'white', 'VirtualRide'), undefined);
+    assert.equal(ink('Cycling', 'orange', 'VirtualRide'), 'white');
+    assert.equal(ink('Cycling', 'black', 'VirtualRide'), 'white');
+    assert.equal(ink('Cycling', 'white', 'Ride'), 'orange');
     assert.equal(ink('Swimming', 'white'), undefined);
     assert.equal(ink('Swimming', 'orange'), 'white');
     assert.equal(ink('Swimming', 'black'), 'white');
@@ -26,8 +30,57 @@ const match: StoryMatch = {
   id: null, status: null, attempts: null, refresh_requested: false,
 };
 
+for (const mode of ['ready', 'taken', 'withdrawn']) {
+  test('private Story choices, no extra notifications · ' + mode, async t => {
+    const rendered: string[] = [];
+    const uploaded: string[] = [];
+    const saved: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      const { host, pathname, searchParams } = new URL(input);
+      assert.equal(host, 'db.invalid');
+      if (pathname === '/rest/v1/strava_story_options') {
+        if (searchParams.has('due')) {
+          assert.equal(searchParams.get('limit'), '2');
+          return Response.json(['video', 'image'].map(media_type => ({
+            ...match, id, media_type, source_key: 'key', asset_id: media_type, sport_type: 'VirtualRide',
+          })));
+        }
+        assert.equal(searchParams.get('selected'), 'eq.false');
+        assert.equal(searchParams.get('source_key'), 'eq.key');
+        return Response.json(mode === 'withdrawn' ? [] : [{ id }]);
+      }
+      if (pathname === '/rest/v1/rpc/claim_story_preview') {
+        const { p_id, p_key, p_asset } = JSON.parse(String(init.body));
+        assert.equal(p_id, id);
+        assert.equal(p_key, 'key');
+        return Response.json(mode === 'taken' ? null : 'render-' + p_asset);
+      }
+      if (pathname.startsWith('/storage/v1/object/strava-stories/')) {
+        uploaded.push(pathname.split('/').pop()!);
+        return Response.json({ Key: 'saved' });
+      }
+      assert.equal(pathname, '/rest/v1/strava_story_previews');
+      assert.deepEqual(JSON.parse(String(init.body)), { ready: true });
+      assert.equal(searchParams.get('draft_id'), 'eq.' + id);
+      saved.push(searchParams.get('render_id')!);
+      return Response.json([{ render_id: 'ready' }]);
+    });
+    const db = createClient('https://db.invalid', 'test', { auth: { persistSession: false } });
+    const result = await prepareStoryPreviews(db, async source => {
+      assert.equal(storyRecolor(source), 'white');
+      rendered.push(source.asset_id);
+      return Buffer.from('overlay composited');
+    });
+    assert.deepEqual(rendered, mode === 'taken' ? [] : ['video','image']);
+    assert.deepEqual(uploaded, mode === 'ready' ? ['render-video.mp4','render-image.jpg'] : []);
+    assert.deepEqual(saved, mode === 'ready' ? ['eq.render-video','eq.render-image'] : []);
+    assert.deepEqual(result, { rendered: uploaded.length, failed: 0 });
+  });
+}
+
 function setup(t: TestContext, options: {
   retry?: boolean; refresh?: boolean; taken?: boolean; withdrawn?: boolean; uploadFailed?: boolean; rejected?: boolean;
+  missingExport?: boolean;
 } = {}) {
   const calls: string[] = [];
   const previous = { ...process.env };
@@ -47,6 +100,12 @@ function setup(t: TestContext, options: {
       return Response.json({ status: options.rejected ? 0 : 1 });
     }
     if (host === 'db.invalid') {
+      if (pathname === '/rest/v1/workout_overlay_gallery') {
+        assert.equal(searchParams.get('id'), 'eq.' + match.activity_id);
+        assert.equal(searchParams.get('revision'), 'eq.' + match.export_revision);
+        assert.equal(searchParams.get('select'), 'sport_type');
+        return Response.json(options.missingExport ? null : { sport_type: 'VirtualRide' });
+      }
       if (pathname === '/rest/v1/strava_story_matches') {
         if (searchParams.get('due') === 'eq.true') return Response.json([row]);
         calls.push('verify');
@@ -88,7 +147,9 @@ function setup(t: TestContext, options: {
   });
   t.after(() => assert.deepEqual(unexpected, []));
   const db = createClient('https://db.invalid', 'test', { auth: { persistSession: false } });
-  const run = () => prepareStories(db, async () => {
+  const run = () => prepareStories(db, async source => {
+    assert.equal(source.sport_type, 'VirtualRide');
+    assert.equal(storyRecolor(source), 'white');
     calls.push('render');
     return Buffer.from('fake mp4');
   });
@@ -142,4 +203,10 @@ test('a failed refresh leaves the existing draft and notification intact', async
   const { calls, run } = setup(t, { refresh: true, uploadFailed: true });
   assert.equal((await run()).failed, 1);
   assert.deepEqual(calls, ['retry', 'render', 'upload']);
+});
+
+test('a replaced cycling export cannot be rendered using a guessed color', async t => {
+  const { calls, run } = setup(t, { refresh: true, missingExport: true });
+  assert.equal((await run()).failed, 1);
+  assert.deepEqual(calls, ['retry']);
 });

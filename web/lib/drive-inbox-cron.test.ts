@@ -7,7 +7,7 @@ import { POST } from '../app/api/cron/drive-inbox/route.js';
 function setup(t: TestContext, options: {
   photo?: boolean; githubError?: boolean; driveError?: boolean; alerted?: boolean;
   dispatched?: boolean; started?: boolean; expired?: boolean;
-  stories?: boolean; storyDispatched?: boolean; weekly?: boolean; weeklyDispatched?: boolean;
+  previews?: boolean; stories?: boolean; storyDispatched?: boolean; weekly?: boolean; weeklyDispatched?: boolean;
 } = {}) {
   Object.assign(process.env, {
     GOOGLE_OAUTH_CLIENT_SECRETS_JSON: JSON.stringify({ installed: { client_id: 'test', client_secret: 'test' } }),
@@ -75,6 +75,11 @@ function setup(t: TestContext, options: {
       calls.push('compose');
       return new Response(null, {status: options.githubError ? 403 : 204});
     }
+    if (pathname === '/rest/v1/strava_story_options') {
+      assert.equal(searchParams.get('due'), 'eq.true');
+      assert.equal(searchParams.get('limit'), '1');
+      return Response.json(options.previews ? [{ id: 'preview' }] : []);
+    }
     if (pathname === '/rest/v1/strava_story_matches') {
       assert.equal(searchParams.get('due'), 'eq.true');
       assert.equal(searchParams.get('limit'), '1');
@@ -126,6 +131,12 @@ test('queued worker suppresses a duplicate dispatch', async t => {
 
 test('a later overlay starts Story preparation without a new inbox upload', async t => {
   const { calls, post } = setup(t, { stories: true });
+  assert.equal((await post()).status, 202);
+  assert.deepEqual(calls, ['settings', 'drive', 'stories', 'prepare', 'stories_dispatched_at']);
+});
+
+test('pending alternatives dispatch even when the main Story is already ready', async t => {
+  const { calls, post } = setup(t, { previews: true });
   assert.equal((await post()).status, 202);
   assert.deepEqual(calls, ['settings', 'drive', 'stories', 'prepare', 'stories_dispatched_at']);
 });

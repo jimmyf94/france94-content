@@ -23,7 +23,7 @@ function setup(t: TestContext) {
   };
   const tasks: Array<() => Promise<void>> = [];
   const ig = { username: approval.username, status: 'FINISHED', reads: 0, unavailable: false, timeout: false, tagFailed: false, withdrawOnUpload: false };
-  const media = { visible: true, type: 'video' };
+  const media = { visible: true, type: 'video', render: id };
   const writes: string[] = [];
   const submissions: unknown[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
@@ -49,7 +49,7 @@ function setup(t: TestContext) {
       }
     }
     assert.equal(host, 'db.invalid');
-    const path = media.type === 'video' ? 'instagram/' + id + '-2.mp4' : id + '.jpg';
+    const path = media.type === 'video' ? 'instagram/' + media.render + '-2.mp4' : media.render + '.jpg';
     if (pathname === '/storage/v1/object/sign/strava-stories/' + path) {
       return Response.json({ signedURL: '/object/sign/strava-stories/' + path + '?token=short' });
     }
@@ -59,7 +59,7 @@ function setup(t: TestContext) {
       if (filter === 'is.null' ? row[field] !== null : filter !== 'eq.' + row[field]) return Response.json([]);
     }
     if (pathname === '/rest/v1/strava_story_matches') {
-      return Response.json(media.visible ? [{ ...row, media_type: media.type }] : []);
+      return Response.json(media.visible ? [{ ...row, media_type: media.type, media_id: media.render }] : []);
     }
     assert.equal(pathname, '/rest/v1/strava_story_drafts');
     if (init.method === 'PATCH') Object.assign(row, JSON.parse(String(init.body)));
@@ -71,6 +71,18 @@ function setup(t: TestContext) {
     videoPath: async (_, key, n) => 'instagram/' + key + '-' + n + '.mp4',
   });
   return { row, ig, media, writes, submissions, run, tasks };
+}
+
+for (const type of ['video', 'image']) {
+  test('approval uses the selected ' + type + ' render with the original draft lock', async t => {
+    const { run, media, row, writes } = setup(t);
+    media.render = 'db141a9b-0fb1-4031-9c46-cf2951e2caed';
+    media.type = type;
+    assert.equal((await run(approval)).state, 'published');
+    assert.ok(writes.includes(media.render + (type === 'image' ? '.jpg' : '-2.mp4')));
+    assert.equal(row.id, id);
+    assert.equal(row.status, 'shared');
+  });
 }
 
 test('checking a ready Story without approval is read-only', async t => {

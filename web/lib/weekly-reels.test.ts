@@ -3,11 +3,13 @@ import test, { type TestContext } from 'node:test';
 import { NextRequest } from 'next/server';
 
 import { GET as list } from '../app/api/content-review/weekly-reels/route';
-import { GET as detail, PATCH } from '../app/api/content-review/weekly-reels/[id]/route';
+import { GET as choices, POST as renderStory } from '../app/api/content-review/stories/[id]/options/route';
+import { GET as detail, PATCH, POST as recut } from '../app/api/content-review/weekly-reels/[id]/route';
 import { GET as media } from '../app/api/content-review/weekly-reels/[id]/media/route';
 import { config, middleware } from '../middleware';
 
 const id = '9c43d368-a5ee-40ff-bed5-be9f83aa40cb';
+const alt = '241d210c-456c-4427-94a4-b94b49415ca0';
 const ctx = { params: Promise.resolve({ id }) };
 const url = 'https://studio.invalid/api/content-review/weekly-reels/' + id;
 const session = { access_token: 'fixture', refresh_token: 'fixture', expires_at: Math.floor(Date.now() / 1000) + 3600 };
@@ -20,7 +22,7 @@ function request(path = '', body?: object) {
   });
 }
 
-function setup(t: TestContext, options: { apps?: string[]; withdrawn?: boolean; conflict?: boolean } = {}) {
+function setup(t: TestContext, options: { apps?: string[]; withdrawn?: boolean; conflict?: boolean; rendering?: boolean } = {}) {
   Object.assign(process.env, {
     NEXT_PUBLIC_SUPABASE_URL: 'https://db.invalid', NEXT_PUBLIC_SUPABASE_ANON_KEY: 'test',
     SUPABASE_URL: 'https://db.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test', ALLOWED_EMAILS: 'test@example.invalid',
@@ -42,7 +44,34 @@ function setup(t: TestContext, options: { apps?: string[]; withdrawn?: boolean; 
       const old = searchParams.has('attempts') && searchParams.get('attempts') !== 'eq.2';
       return Response.json(options.withdrawn || old ? [] : [{ id, status, attempts: 2, week_start: '2026-12-07', week_number: 50 }]);
     }
+    if (pathname === '/rest/v1/weekly_reel_drafts' && init.method === 'GET') {
+      assert.equal(searchParams.get('select'),'id');
+      assert.equal(searchParams.get('status'),'eq.rendering');
+      assert.equal(searchParams.get('remix'),'gt.0');
+      return Response.json(options.rendering ? [{id}] : []);
+    }
+    if (pathname === '/rest/v1/strava_story_options') {
+      assert.equal(searchParams.get('id'),'eq.' + id);
+      assert.equal(searchParams.get('limit'),'3');
+      assert.doesNotMatch(searchParams.get('select')!, /drive|file_id|folder|object|\*/);
+      return Response.json([
+        {asset_id:id, drive_file_id:'private-file', selected:true, media_type:'image', attempts:2,preview_id:id},
+        {asset_id:alt, selected:false, media_type:'video',attempts:2,preview_id:alt},
+      ]);
+    }
     const body = JSON.parse(String(init.body));
+    if (pathname === '/storage/v1/object/sign/strava-stories/' + alt + '.mp4') {
+      assert.equal(body.expiresIn, 600);
+      return Response.json({signedURL:'/object/sign/strava-stories/private.mp4?token=short'});
+    }
+    if (pathname === '/rest/v1/rpc/request_story_render' && body.p_action === 'select') {
+      assert.equal(body.p_asset,alt);
+      return Response.json(body.p_attempts === 2 && body.p_preview === alt);
+    }
+    if (pathname === '/rest/v1/rpc/request_weekly_remix' || pathname === '/rest/v1/rpc/request_story_render') {
+      assert.equal(body.p_id,id);
+      return Response.json(body.p_attempts === 2);
+    }
     if (pathname === '/rest/v1/weekly_reel_drafts') {
       assert.equal(init.method, 'PATCH');
       assert.equal(searchParams.get('id'), 'eq.' + id);
@@ -94,7 +123,51 @@ test('withdrawn weekly Reels are inaccessible, including direct download and che
   assert.equal((await detail(request(), ctx)).status, 404);
   assert.equal((await media(request('/media?v=2&download=1'), ctx)).status, 404);
   assert.equal((await PATCH(request('', { status: 'shared', attempts: 2 }), ctx)).status, 404);
-  assert.deepEqual(calls, Array(4).fill('/rest/v1/weekly_reel_reviews'));
+  assert.deepEqual(calls, ['weekly_reel_reviews','weekly_reel_reviews','weekly_reel_drafts','weekly_reel_reviews',
+    'weekly_reel_reviews'].map(name => '/rest/v1/' + name));
+});
+
+test('a queued recut shows progress without signing the previous revision', async t => {
+  const calls = setup(t, {withdrawn:true, rendering:true});
+  const result = await detail(request(),ctx);
+  assert.equal(result.status,202);
+  assert.deepEqual(await result.json(),{rendering:true});
+  assert.equal(calls.length,2);
+});
+
+test('rerenders require valid same-origin input and refuse stale selections without posting', async t => {
+  const calls = setup(t);
+  const old = process.env.GH_DISPATCH_TOKEN;
+  delete process.env.GH_DISPATCH_TOKEN;
+  t.after(() => { if (old) process.env.GH_DISPATCH_TOKEN=old; });
+  const post = (body: object, origin='https://studio.invalid') => new NextRequest(url, {
+    headers:{cookie,origin,'content-type':'application/json'},method:'POST',body:JSON.stringify(body),
+  });
+  const options = await choices(request(),ctx);
+  assert.doesNotMatch(JSON.stringify(await options.json()),/private-file|drive_file_id/);
+  for (const [run,body] of [[recut,{action:'regenerate'}],[renderStory,{asset:id,revision:id}]] as const) {
+    assert.equal((await run(post({...body,attempts:2},'https://elsewhere.invalid'),ctx)).status,403);
+    assert.equal((await run(post({...body,attempts:2,publish:true}),ctx)).status,400);
+    assert.equal((await run(post({...body,attempts:1}),ctx)).status,409);
+    assert.equal((await run(post({...body,attempts:2}),ctx)).status,202);
+  }
+  assert.equal(calls.length,5);
+});
+
+test('only an exact, current finished alternate can be previewed and selected without dispatch', async t => {
+  const calls = setup(t);
+  const asset = '/options?asset=' + alt + '&preview=' + alt;
+  assert.equal((await choices(request(asset + '&v=1'), ctx)).status, 404);
+  assert.equal((await choices(request(asset + '&v=2'), ctx)).status, 307);
+  const select = (preview?: string) => renderStory(new NextRequest(url, {
+    headers: {cookie, 'content-type':'application/json', origin:'https://studio.invalid'}, method:'POST',
+    body: JSON.stringify({asset:alt, attempts:2, revision:id, action:'select', preview}),
+  }), ctx);
+  assert.equal((await select()).status,400);
+  assert.equal((await select(id)).status,409);
+  assert.equal((await select(alt)).status,200);
+  assert.equal(calls.filter(p => p.includes('/object/sign/')).length,1);
+  assert.equal(calls.filter(p => p.includes('/rpc/')).length,2);
 });
 
 test('playback and download only sign the current private MP4', async t => {

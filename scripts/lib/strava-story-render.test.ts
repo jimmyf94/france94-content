@@ -6,8 +6,13 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
 import sharp from 'sharp';
-import { renderStravaStory } from './strava-story-render.js';
+import { renderStravaStory, storyClipOffset } from './strava-story-render.js';
 import { probeVideo, withTempDir } from './video-preprocess.js';
+
+test('regeneration cycles full-length sections and leaves short clips intact', () => {
+  assert.deepEqual([0, 1, 2, 3].map(n => storyClipOffset(85, n)), [0, 35, 70, 0]);
+  for (const duration of [null, 11.01, 15]) assert.equal(storyClipOffset(duration, 2), 0);
+});
 
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const ffmpeg = (...args: string[]) => promisify(execFile)(bin, ['-loglevel', 'error', ...args]);
@@ -71,6 +76,19 @@ test('bike and run overlays grow to 1058 px tall or leave 12 px side margins, wi
       await renderStravaStory({ sourcePath, outputPath, overlayPath, mediaType: 'image', discipline });
       assert.deepEqual(await artworkBounds(outputPath), [width, height, Math.floor((1080 - width) / 2), 1380], discipline);
     }
+  });
+});
+
+test('virtual ride grids retain 15% side margins after transparent padding is trimmed', async () => {
+  await withTempDir('story-virtual-', async dir => {
+    const sourcePath = path.join(dir, 'source.jpg');
+    const outputPath = path.join(dir, 'story.jpg');
+    await sharp({ create: { width: 108, height: 192, channels: 3, background: 'black' } }).jpeg().toFile(sourcePath);
+    await renderStravaStory({
+      sourcePath, outputPath, overlayPath: await overlay(dir, 'white'),
+      mediaType: 'image', discipline: 'Cycling', sportType: 'VirtualRide',
+    });
+    assert.deepEqual(await artworkBounds(outputPath), [756, 378, 162, 1380]);
   });
 });
 

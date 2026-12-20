@@ -10,10 +10,10 @@ import { renderVideoShot } from './weekly-reel-video.js';
 const bin = process.env.FFMPEG_PATH?.trim() || (typeof ffmpegStatic === 'string' ? ffmpegStatic : 'ffmpeg');
 const run = promisify(execFile);
 const flags = ['-nostdin', '-y', '-loglevel', 'error', '-abort_on', 'empty_output_stream'];
-// The default VP9 decoder drops the transparency on the Classic WebM.
+// The default VP9 decoder drops the transparency on the recap WebM.
 const vp9 = ['-threads', '2', '-c:v', 'libvpx-vp9', '-protocol_whitelist', 'file'];
 
-async function classicLength(path: string) {
+async function recapLength(path: string) {
   const probe = await probeVideo(path);
   const duration = probe.durationSeconds ?? 0;
   if (probe.width !== 1080 || probe.height !== 1920 ||
@@ -23,7 +23,7 @@ async function classicLength(path: string) {
   const { stdout } = await run(bin, [...flags, ...vp9, '-i', path, '-frames:v', '1',
     '-vf', 'alphaextract,scale=108:192:flags=area', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'],
   { encoding: 'buffer', timeout: 20_000 });
-  if (!stdout.some(v => v < 16) || !stdout.some(v => v > 100)) throw new Error('Missing transparent Classic artwork');
+  if (!stdout.some(v => v < 16) || !stdout.some(v => v > 100)) throw new Error('Missing transparent recap artwork');
   return duration;
 }
 
@@ -34,15 +34,16 @@ export type WeeklyCut = {
 export async function renderWeeklyReel(
   animation: Buffer, music: Buffer, videos: WeeklyVideo[], clips: WeeklyClip[],
   download: (video: WeeklyVideo) => Promise<Buffer>,
+  remix = 0,
 ): Promise<WeeklyCut> {
   return withTempDir('fr94-weekly-', async dir => {
-    const recap = join(dir, 'classic.webm');
+    const recap = join(dir, 'recap.webm');
     const master = join(dir, 'music.mp3');
     const cuts = join(dir, 'week.ffconcat');
     const output = join(dir, 'weekly.mp4');
     await writeFile(recap, animation);
     await writeFile(master, music);
-    const plan = videoPlan(videos, clips, await classicLength(recap));
+    const plan = videoPlan(videos, clips, await recapLength(recap), remix);
     const seconds = plan.frames / 30;
     const start = plan.introFrames / 30;
     const paths = new Map<string,string>();
@@ -61,7 +62,7 @@ export async function renderWeeklyReel(
     }
     await writeFile(cuts, list.join('\n') + '\n');
 
-    // Keep the variable-time Classic slides and final totals intact. The footage
+    // Keep the variable-time recap frames and final totals intact. The footage
     // stays at full brightness outside the small shadow around the lettering.
     const filter = [
       '[0:v]settb=AVTB,setpts=N/(30*TB)[base]',

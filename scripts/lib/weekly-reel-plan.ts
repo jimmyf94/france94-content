@@ -70,10 +70,14 @@ export function weeklyCuts(totalFrames: number): number[] {
   return sectionBeats(total - 4).slice(0, -1).map(count => frame(cursor += count));
 }
 
-export function videoPlan(videos: WeeklyVideo[], clips: WeeklyClip[], duration: number) {
+export function videoPlan(videos: WeeklyVideo[], clips: WeeklyClip[], duration: number, remix = 0) {
   if (!Number.isFinite(duration) || duration < 1 || duration > 45) throw new Error('Invalid Classic animation');
   const options = passages(videos, clips);
   if (!options.length) throw new Error('No usable video passages');
+  // A requested recut changes the opening angle and in-points. Retries of
+  // the same request reproduce the same sequence and music timing.
+  const shift = remix % options.length;
+  if (shift) options.push(...options.splice(0, shift));
   const { beats, total, intro } = sections(duration);
   const shots: Shot[] = [];
   const seen = new Map<string, number>();
@@ -107,11 +111,12 @@ export function videoPlan(videos: WeeklyVideo[], clips: WeeklyClip[], duration: 
         const span = end - p.start - length;
         const taken = spans.get(a.id) ?? [];
         // Spread returns to the same camera angle across distinct source moments.
-        const offsets = [final ? end - length : p.start + span * (hero(p) ? .52 : .22),
+        const cue = remix ? (remix * .381966 + i * .17) % 1 : (hero(p) ? .52 : .22);
+        const offsets = [final ? end - length : p.start + span * cue,
           p.start + span * .78, p.start, end - length, ...taken.map(t => t[1] + .04)];
         const fresh = offsets.find(o => o >= p.start && o + length <= end + .00001 &&
           taken.every(([from,to]) => o >= to || o + length <= from));
-        const score = (final ? 200 : 0) + (fresh != null ? 40 : 0)
+        const score = (remix && i === 0 && p === options[0] ? 35 : 0) + (final ? 200 : 0) + (fresh != null ? 40 : 0)
           + (a.id !== prev?.id ? 24 : 0) + (!seen.has(a.id) ? 15 : 0) + (!days.has(a.shot_day) ? 4 : 0)
           + (prev?.activity !== a.activity ? 3 : 0) + (vertical(p) ? 2 : 0)
           + (i === 0 && hero(p) ? 12 : 0) + Number(a.quality_score) - p.uses * 5 - (seen.get(a.id) ?? 0);

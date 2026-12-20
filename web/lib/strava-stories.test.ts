@@ -19,7 +19,7 @@ function request(body?: Record<string, unknown>, download = false) {
   });
 }
 
-function setup(t: TestContext, available = true) {
+function setup(t: TestContext, available = true, render = id) {
   Object.assign(process.env, { SUPABASE_URL: 'https://db.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test' });
   const calls: string[] = [];
   let status = 'ready';
@@ -30,7 +30,7 @@ function setup(t: TestContext, available = true) {
     if (pathname === '/rest/v1/strava_story_matches') {
       assert.doesNotMatch(searchParams.get('select')!, /drive|overlay_id|root_id|folder_id|\*/);
       assert.ok(searchParams.has('status'));
-      return Response.json(available ? [{ id, media_type: 'video', activity_date: '2026-12-16', status }] : []);
+      return Response.json(available ? [{ id, media_id:render, media_type: 'video', activity_date: '2026-12-16', attempts: 1, status }] : []);
     }
     const body = JSON.parse(String(init.body));
     if (pathname === '/rest/v1/strava_story_drafts') {
@@ -43,7 +43,7 @@ function setup(t: TestContext, available = true) {
       status = body.status;
       return Response.json([{ id }]);
     }
-    assert.equal(pathname, '/storage/v1/object/sign/strava-stories/' + id + '.mp4');
+    assert.equal(pathname, '/storage/v1/object/sign/strava-stories/' + render + '.mp4');
     assert.equal(body.expiresIn, 600);
     return Response.json({ signedURL: '/object/sign/strava-stories/test.mp4?token=short' });
   });
@@ -74,6 +74,13 @@ test('download uses a short-lived URL for the private Story, never a source file
   const signed = new URL(res.headers.get('location')!);
   assert.equal(signed.hostname, 'db.invalid');
   assert.match(signed.searchParams.get('download')!, /^France94-2026-12-16-.*\.mp4$/);
+});
+
+test('switching media signs the chosen file and keeps the original draft link', async t => {
+  const render = '5dc34384-4b6f-4efb-9613-7d2314a573ce';
+  const calls = setup(t, true, render);
+  assert.equal((await media(request(undefined, true), ctx)).status, 307);
+  assert.ok(calls.some(p => p.endsWith(render + '.mp4')));
 });
 
 test('reviewing, downloading, dismissing, reopening and marking as posted never schedule or publish', async t => {

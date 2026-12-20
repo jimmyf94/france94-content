@@ -41,11 +41,11 @@ function Weeks({ items }: { items: WeeklyReel[] }) {
       {ready.length ? (
         <p className="mb-2 text-sm text-[var(--muted)]">
           New Reels use only original video clips recorded that week. Studio cuts them to music,
-          mutes camera audio and layers the full white Classic recap over the footage.
+          mutes camera audio and layers the weekly recap over the footage.
         </p>
       ) : (
         <p className="rounded-xl border border-[var(--border)] p-5 text-sm text-[var(--muted)]">
-          No Reels waiting. Studio needs eligible videos recorded that week and the white Classic recap animation.
+          No Reels waiting. Studio needs eligible videos recorded that week and a weekly recap animation.
         </p>
       )}
       {[ready, history].map((group, index) => group.length > 0 && (
@@ -115,6 +115,19 @@ function Review({ draft, compare }: { draft: WeeklyReel; compare: boolean }) {
       if (local) URL.revokeObjectURL(local);
     };
   }, [preview, filename]);
+
+  async function regenerate() {
+    if (busy || saving || !window.confirm('Replace this private cut with a new edit? You’ll need to choose music again.')) return;
+    setSaving(true);
+    setSaveError(false);
+    video.current?.pause();
+    try {
+      const result = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({action:'regenerate', attempts:item.attempts})});
+      if (result.status !== 202) throw new Error();
+      window.location.reload();
+    } catch { setSaving(false); setSaveError(true); }
+  }
 
   async function share() {
     if (!media?.file) return;
@@ -191,6 +204,8 @@ function Review({ draft, compare }: { draft: WeeklyReel; compare: boolean }) {
                 Download MP4
               </a>
             </div>
+            {item.status === 'ready' && <button type="button" className="cockpit-btn-secondary mt-2 min-h-11 w-full"
+              disabled={saving || busy} onClick={() => void regenerate()}>Regenerate Reel</button>}
             {shareFailed && <p role="alert" className="mt-2 text-sm text-[var(--warn)]">Sharing failed. Download the MP4 instead.</p>}
             {item.status === 'ready' && (
               <p className="mt-3 text-sm text-[var(--muted)]">
@@ -223,15 +238,22 @@ function Reload() {
 
 export function WeeklyReels({ id, compare = false }: { id?: string; compare?: boolean }) {
   const [items, setItems] = useState<WeeklyReel[] | null>(null);
+  const [rendering, setRendering] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     const controller = new AbortController();
+    let timer: number | undefined;
     async function load() {
       try {
         const res = await fetch(id ? endpoint + '/' + id : endpoint, { cache: 'no-store', signal: controller.signal });
         if (controller.signal.aborted) return;
         if (res.status === 401) {
           window.location.assign('/login?next=' + encodeURIComponent(window.location.pathname + window.location.search));
+          return;
+        }
+        if (res.status === 202 && id) {
+          setRendering(true);
+          timer = window.setTimeout(load, 15000);
           return;
         }
         if (res.status === 404) return setError('This Reel is no longer available.');
@@ -243,7 +265,7 @@ export function WeeklyReels({ id, compare = false }: { id?: string; compare?: bo
       }
     }
     void load();
-    return () => controller.abort();
+    return () => { controller.abort(); window.clearTimeout(timer); };
   }, [id]);
 
   return (
@@ -253,7 +275,7 @@ export function WeeklyReels({ id, compare = false }: { id?: string; compare?: bo
         {error ? (
           <p role="alert" className="text-sm">{error} <Reload /></p>
         ) : !items ? (
-          <p role="status" className="text-sm text-[var(--muted)]">Loading weekly Reels…</p>
+          <p role="status" className="text-sm text-[var(--muted)]">{rendering ? 'Studio is cutting a new version. This page will update automatically.' : 'Loading weekly Reels…'}</p>
         ) : id ? <Review draft={items[0]} compare={compare} /> : <Weeks items={items} />}
       </div>
     </main>

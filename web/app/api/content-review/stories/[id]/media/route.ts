@@ -14,7 +14,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   const version = req.nextUrl.searchParams.get('v');
   if (version !== null && !/^\d{1,9}$/.test(version)) return storyResponse({ error: 'Invalid preview' }, 400);
   const query = db.from('strava_story_matches')
-    .select('id,activity_date,media_type').eq('id', id).in('status', ['ready', 'shared', 'dismissed']);
+    .select('id,activity_date,media_type,media_id').eq('id', id).eq('refresh_requested', false).in('status', ['ready', 'shared', 'dismissed']);
   if (version !== null) query.eq('attempts', Number(version));
   const { data, error } = await query.maybeSingle();
   if (error) return storyResponse({ error: 'Could not load Story' }, 503);
@@ -22,7 +22,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 
   const extension = data.media_type === 'video' ? '.mp4' : '.jpg';
   const download = req.nextUrl.searchParams.get('download') === '1';
-  const signed = await db.storage.from('strava-stories').createSignedUrl(data.id + extension, 600,
+  const signed = await db.storage.from('strava-stories').createSignedUrl((data.media_id ?? data.id) + extension, 600,
     download ? { download: 'France94-' + data.activity_date + '-' + data.id + extension } : {});
   if (!signed.data?.signedUrl) return storyResponse({ error: 'Story media unavailable' }, 503);
 

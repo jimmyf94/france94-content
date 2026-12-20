@@ -65,6 +65,21 @@ function Queue({ items }: { items: StoryDraft[] }) {
 
 function Review({ draft }: { draft: StoryDraft }) {
   const [item, setItem] = useState(draft);
+  useEffect(() => {
+    if (!item.refresh_requested) return;
+    const controller = new AbortController();
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch(endpoint + '/' + item.id, {cache:'no-store',signal:controller.signal});
+        if (res.ok) {
+          const { item: next } = await res.json();
+          if (!next.refresh_requested && next.status === 'ready') setItem(next);
+        }
+      } catch { /* Retry on the next poll. */ }
+    }, 10000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [item.id, item.refresh_requested]);
   const mediaUrl = `${endpoint}/${item.id}/media?v=${item.attempts}`;
 
   return (

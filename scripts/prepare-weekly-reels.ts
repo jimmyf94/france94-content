@@ -9,7 +9,7 @@ import { renderWeeklyReel, type WeeklyCut } from './lib/weekly-reel-render.js';
 import { sendPushover } from './notify-ingest.js';
 
 export type WeeklyJob = {
-  video_keys: string[]; week_start: string; week_end: string; week_number: number; source_hash: string;
+  remix?: number; video_keys: string[]; week_start: string; week_end: string; week_number: number; source_hash: string;
   parent_id: string; folder_id: string; filename: string; recap_id: string;
   id: string | null; attempts: number | null; status: 'rendering' | 'ready' | null; notice_only: boolean;
 };
@@ -38,9 +38,9 @@ async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, videos: Week
   const [folder, animation] = await Promise.all([metadata(job.folder_id), metadata(job.recap_id)]);
   if (folder.trashed || !folder.parents?.includes(job.parent_id) || animation.trashed ||
       !animation.parents?.includes(job.folder_id) || animation.name !== job.filename ||
-      !job.filename.endsWith('_bilan_animation_white.webm') || animation.mimeType !== 'video/webm') {
-    console.warn('Classic folder or export unavailable');
-    throw new Error('Missing Classic export');
+      !/_bilan_(animation|grid_motion)_white\.webm$/.test(job.filename) || animation.mimeType !== 'video/webm') {
+    console.warn('Recap folder or export unavailable');
+    throw new Error('Missing weekly export');
   }
   const [recap, music] = await Promise.all([
     fetchDriveFileMedia(drive, job.recap_id, 20 * 1024 * 1024), soundtrack(db).catch(() => {
@@ -53,7 +53,7 @@ async function composeFromDrive(db: SupabaseClient, job: WeeklyJob, videos: Week
     if (source.trashed || !source.mimeType?.startsWith('video/') ||
         (video.checksum && source.md5Checksum !== video.checksum)) throw new Error('Source changed');
     return fetchDriveFileMedia(drive, video.drive_file_id, maxAnalysisFileBytes());
-  });
+  }, job.remix);
 }
 
 // The initial lease exceeds the job timeout. A delivery retry keeps the original
@@ -65,7 +65,7 @@ async function claim(db: SupabaseClient, row: WeeklyJob) {
   const query = row.id ?
     db.from(drafts).update(row.notice_only ? { next_attempt_at } : { ...revision, status: 'rendering' })
       .eq('id', row.id).eq('status', row.status!).eq('attempts', row.attempts!)
-      .is('reviewed_at', null).lte('next_attempt_at', afterMinutes(0)) :
+      .is('reviewed_at', null).is('music_claim', null).is('music_media_id', null).lte('next_attempt_at', afterMinutes(0)) :
     db.from(drafts).insert({ ...revision, week_start: row.week_start });
   const { data, error } = await query.select('id').maybeSingle();
   if (error?.code === '23505') return null;
@@ -164,7 +164,7 @@ export async function prepareWeeklyReel(
     const sent = await notify({
       title: 'France94 · Weekly Reel ready', weeklyReelId: id,
       message: 'S' + job.week_number + ' · ' + Math.round(duration_seconds) + 's · ' +
-        video_count + (video_count === 1 ? ' video' : ' videos') + ' · Classic + music' + '\nReview your private draft in Studio.',
+        video_count + (video_count === 1 ? ' video' : ' videos') + (job.filename.endsWith('_grid_motion_white.webm') ? ' · Grid + music' : ' · Classic + music') + '\nReview your private draft in Studio.',
     });
     if (sent !== 'sent') throw new Error('Delivery failed');
     step = 'receipt';
