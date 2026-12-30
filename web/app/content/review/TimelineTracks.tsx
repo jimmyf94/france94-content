@@ -61,22 +61,32 @@ function arrange(timeline: ReelTimeline) {
     end += clipFrames(clip);
     return { clip, index, start, end };
   });
+  // Frontmost footage sits on the top lane, even when it starts later.
+  const videos:Block[][]=[];
+  for(const block of layers.filter(o=>o.kind==='video').reverse()){
+    let lane=0;
+    videos.forEach((items,i)=>{
+      if(items.some(b=>b.start<block.end && block.start<b.end))lane=i+1;
+    });
+    (videos[lane]??=[]).push(block);
+  }
   return {
-    shots, titles: lanes(layers.filter(o => o.kind !== 'gradient')),
+    shots, videos, titles: lanes(layers.filter(o => o.kind !== 'gradient' && o.kind !== 'video')),
     gradients: lanes(layers.filter(o => o.kind === 'gradient')),
     audio: lanes(timeline.audio.map(a => ({ ...a, label: a.name + (a.volume === 0 ? ' · muted' : '') }))),
   };
 }
 
-function TrackIcon({ type }: { type: 'video' | 'titles' | 'gradients' | 'audio' }) {
+function TrackIcon({ type }: { type: 'video' | 'videos' | 'titles' | 'gradients' | 'audio' }) {
   const d = {
+    videos:'M3 4h18v13H3z M6 20h12 M10 8l5 2.5L10 13z',
     video: 'M3 5h12v14H3z M15 10l6-4v12l-6-4',
     titles: 'M5 8V5h14v3 M12 5v14 M9 19h6',
     gradients: 'M4 20h16 M4 16h16 M4 12h16 M4 8h3 M10 8h4 M17 8h3 M4 4h.1 M12 4h.1 M20 4h.1',
     audio: 'M3 10v4 M7.5 6v12 M12 3v18 M16.5 7v10 M21 10v4',
   }[type];
   return (
-    <span className={styles.rail} title={{titles:'Titles and graphics',gradients:'Gradients',audio:'Audio',video:'Footage'}[type]}>
+    <span className={styles.rail} title={{titles:'Titles and graphics',gradients:'Gradients',audio:'Audio',video:'Footage',videos:'Video layers'}[type]}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
     </span>
@@ -99,7 +109,15 @@ export function TimelineTracks({
     gesture.current = next;
     drawGesture(next);
   }
-  const { shots, titles, gradients, audio } = useMemo(() => arrange(timeline), [timeline]);
+  const { shots, videos, titles, gradients, audio } = useMemo(() => arrange(timeline), [timeline]);
+  useEffect(()=>{
+    const root=viewport.current;
+    const active=root?.querySelector('[data-selected="true"]');
+    if(!root || !active || gesture.current)return;
+    const box=root.getBoundingClientRect(), item=active.getBoundingClientRect();
+    if(item.top<box.top+25)root.scrollTop+=item.top-box.top-25;
+    else if(item.bottom>box.bottom-8)root.scrollTop+=item.bottom-box.bottom+8;
+  },[selectedId,videos.length]);
   const total = timelineFrames(timeline);
   const pixels = (Math.max(1, width - rail - 10) / total) * zoom;
   const tick = [1, 3, 6, 15, 30, 60, 90, 150, 300, 600, 900, 1800, 3600]
@@ -112,7 +130,7 @@ export function TimelineTracks({
     end: drag.block.end + (drag.action === 'in' ? 0 : drag.delta),
     verb: drag.action === 'move' ? 'Move' : 'Trim ' + drag.action,
   } : null;
-  const selectedBlock = [...titles, ...gradients, ...audio].flat().find(b => b.id === selectedId);
+  const selectedBlock = [...videos, ...titles, ...gradients, ...audio].flat().find(b => b.id === selectedId);
   const playX = clamp(frame, 0, total) * pixels;
 
   useEffect(() => {
@@ -318,7 +336,7 @@ export function TimelineTracks({
     );
   }
 
-  function blocks(type: 'titles' | 'gradients' | 'audio', rows: Block[][]) {
+  function blocks(type: 'videos' | 'titles' | 'gradients' | 'audio', rows: Block[][]) {
     return (
       <div className={styles.row} data-track={type}>
         <TrackIcon type={type} />
@@ -368,6 +386,7 @@ export function TimelineTracks({
                 </span>)}
             </div>
           </div>
+          {videos.length>0 && blocks('videos', videos)}
           <div className={styles.row} data-track="video">
             <TrackIcon type="video" />
             <div className={styles.content}>

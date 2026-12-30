@@ -1,5 +1,5 @@
 import {
-  clipAt, clipFrames, getTimelineLayers, MAX_TIMELINE_FRAMES, parseTimeline, splitTimeline, timelineFrames,
+  clipAt, clipFrames, getTimelineLayers, MAX_TIMELINE_CLIPS, MAX_TIMELINE_FRAMES, parseTimeline, splitTimeline, timelineFrames,
   type ReelTimeline, type TimelineAudio, type TimelineClip, type TimelineOverlay,
 } from './reel-timeline.js';
 
@@ -36,7 +36,9 @@ export function pasteSelection(t: ReelTimeline, copy: TimelineCopy, frame: numbe
     // parts with their own source frames and attached artwork. Independent
     // audio and layers retain their original times on the Reel clock.
     const split = splitTimeline(t, frame, newId);
-    if (split.clips.length >= 40) throw new Error('Pasting here would exceed the 40-shot limit.');
+    if (split.clips.length >= MAX_TIMELINE_CLIPS) {
+      throw new Error('Pasting here would exceed the ' + MAX_TIMELINE_CLIPS + '-shot limit.');
+    }
     const index = frame === length ? split.clips.length : clipAt(split, frame).index;
     const shot = structuredClone(copy.item);
     shot.id = selected;

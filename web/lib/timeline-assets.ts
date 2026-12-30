@@ -42,16 +42,19 @@ export function asTimelineAsset(row: Record<string, unknown>): TimelineAsset | n
 }
 
 // A timeline can have hundreds of graphic layers. Bound each PostgREST URL.
-export async function timelineAssets(db: SupabaseClient, ids: string[]) {
+export async function timelineAssets(db: SupabaseClient, ids: string[], driveIds?: Map<string,string>) {
   const uniqueIds = [...new Set(ids)];
   const map = new Map<string, TimelineAsset>();
   for (let i = 0; i < uniqueIds.length; i += 60) {
     const { data, error } = await db.from('content_assets').select(TIMELINE_ASSET_COLUMNS)
       .in('id', uniqueIds.slice(i, i + 60));
     if (error) throw error;
-    for (const row of data ?? []) {
-      const asset = asTimelineAsset(row as unknown as Record<string, unknown>);
-      if (asset) map.set(asset.assetId, asset);
+    for (const row of (data ?? []) as unknown as Record<string, unknown>[]) {
+      const asset = asTimelineAsset(row);
+      if (asset) {
+        map.set(asset.assetId, asset);
+        driveIds?.set(asset.assetId, String(row.drive_file_id));
+      }
     }
   }
   return map;
@@ -72,6 +75,10 @@ export function validateTimelineAssets(timeline: ReelTimeline, assets: Map<strin
   }
   for (const overlay of getTimelineLayers(timeline)) {
     if (overlay.kind === 'graphic') check(overlay.assetId!, 'image');
+    if (overlay.kind === 'video') {
+      const {inFrame,sourceFrames} = overlay.video!;
+      check(overlay.assetId!, 'video', sourceFrames, inFrame + overlay.end - overlay.start);
+    }
   }
   for (const audio of timeline.audio) {
     check(audio.assetId, 'audio', audio.sourceFrames, audio.inFrame + audio.end - audio.start);
@@ -79,17 +86,23 @@ export function validateTimelineAssets(timeline: ReelTimeline, assets: Map<strin
 }
 
 export async function checkTimelineSources(db: SupabaseClient, timeline: ReelTimeline) {
-  validateTimelineAssets(timeline, await timelineAssets(db, timelineAssetIds(timeline)));
+  const ids = timelineAssetIds(timeline);
+  const driveIds = new Map<string,string>();
+  validateTimelineAssets(timeline, await timelineAssets(db, ids, driveIds));
   const fonts = new Set<string>();
   for (const cue of getTimelineLayers(timeline)) {
     if (cue.kind === 'text' && cue.font?.startsWith('custom-')) fonts.add(cue.font);
   }
-  if (!fonts.size) return;
-  const library = await listCustomFonts(db).catch(() => {
-    throw new TimelineError('Could not verify uploaded fonts. Try again.', 503);
-  });
-  for (const font of library) fonts.delete(font.id);
   if (fonts.size) {
-    throw new TimelineError('An uploaded font is missing. Choose another font or upload it again.', 422);
+    const library = await listCustomFonts(db).catch(() => {
+      throw new TimelineError('Could not verify uploaded fonts. Try again.', 503);
+    });
+    for (const font of library) fonts.delete(font.id);
+    if (fonts.size) {
+      throw new TimelineError('An uploaded font is missing. Choose another font or upload it again.', 422);
+    }
   }
+  // Keep the pairing independent of database result order. Drive IDs stay
+  // server-side and are never fields on assets shown in the media picker.
+  return { source_asset_ids: ids, source_drive_file_ids: ids.map(id => driveIds.get(id)!) };
 }

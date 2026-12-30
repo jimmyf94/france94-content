@@ -54,6 +54,8 @@
 .settings .remove{background:none;color:#fca5a5}
 .presetActions{display:flex;flex-wrap:wrap;gap:4px}
 .settings .presetActions button{font-size:11px;flex:auto;padding:5px 6px}
+.settings .presetActions button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.settings h3 button{letter-spacing:normal;color:var(--text);font-size:11px;padding:4px 8px}
 .tools .presets{color:var(--accent);border-color:#705629}
 .tools .presets[aria-pressed=true]{background:var(--accent-muted)}
 .fields{flex-wrap:wrap}

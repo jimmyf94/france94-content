@@ -8,7 +8,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import {
-  parseTimeline, projectTimelineLayers, timelineAssetIds, timelineFrames,
+  getTimelineLayers, parseTimeline, projectTimelineLayers, timelineAssetIds, timelineFrames,
   type ReelTimeline, type TimelineClip, type TimelineOverlay,
 } from '../reel-timeline.js';
 import {
@@ -98,7 +98,7 @@ async function readSources(input: TimelineInput, dir: string) {
   const ids = timelineAssetIds(timeline);
   const stills = new Set(timeline.clips.filter(c => c.kind === 'image').map(c => c.assetId));
   const overlays = timeline.clips.flatMap(c => c.overlays);
-  const graphics = new Set(overlays.filter(o => !o.imageBox).map(o => o.assetId));
+  const graphics = new Set(overlays.filter(o => o.kind === 'graphic' && !o.imageBox).map(o => o.assetId));
   const positioned = new Set(overlays.filter(o => o.imageBox).map(o => o.assetId));
   const sources = new Map<string, Source>();
   // Only keep one Drive response in memory at a time. Repeated/split shots
@@ -112,7 +112,10 @@ async function readSources(input: TimelineInput, dir: string) {
       // legacy full-frame graphic and a separately positioned image.
       const image: Source = { path: base + '.png' };
       if (stills.has(id)) {
-        await sharp(data).autoOrient().resize(width, height, { fit: 'cover' }).png().toFile(image.path);
+        // A still may be used in both Fit and Fill shots. Preserve its aspect
+        // ratio and leave the final crop to the same transform as video.
+        await sharp(data).autoOrient().resize(width * 3, height * 3, { fit: 'inside', withoutEnlargement: true })
+          .flatten({ background: '#000000' }).png().toFile(image.path);
       }
       if (graphics.has(id)) {
         image.graphic = base + '-graphic.png';
@@ -140,37 +143,95 @@ const ff = (bin: string, dir: string, args: string[]) => run(bin, [
   '-nostdin', '-y', '-hide_banner', '-loglevel', 'error', '-filter_complex_threads', '3', ...args,
 ], { cwd: dir, timeout: 240_000 });
 
+type VideoStream = {
+  codec_type: string; codec_name?: string; color_transfer?: string; pix_fmt?: string;
+  disposition?: { attached_pic?: number };
+};
+type Transform = NonNullable<TimelineClip['transform']>;
+const centred: Transform = { x: width / 2, y: height / 2, scale: 1 };
+const position = ({ x, y }: Transform) =>
+  "x='2*round((" + x + "-overlay_w/2)/2)':y='2*round((" + y + "-overlay_h/2)/2)'";
+
+// Every input runs on the same integer frame clock. A short preroll keeps
+// the camera frame straddling a cut at 24/25 fps. WebM recaps can have gaps
+// of several seconds between frames, or no duration/index at all. Decode
+// from their previous keyframe so a trim into a hold still has its image.
+function movie(args: string[], input: Source, from: number, frames: number, still: boolean, label: string) {
+  const streams = input.probe?.raw.streams as VideoStream[] | undefined;
+  const video = streams?.find(v => v.codec_type === 'video' && !v.disposition?.attached_pic);
+  const duration = input.probe?.durationSeconds;
+  if (!still && (!video || (duration != null && duration * fps + 2 < from + frames))) {
+    throw new Error('Missing or insufficient footage at ' + label);
+  }
+  // FFmpeg's native VP8 and VP9 decoders silently discard WebM BlockAdditional alpha.
+  const decoder = video?.codec_name === 'vp9' ? 'libvpx-vp9' : video?.codec_name === 'vp8' ? 'libvpx' : '';
+  const lead = still ? 0 : duration == null ? from : Math.min(fps, from);
+  const stop = lead + frames;
+  args.push('-threads', '2', '-max_pixels', String(8192 * 4608), '-protocol_whitelist', 'file');
+  if (still) args.push('-framerate', String(fps));
+  else {
+    if (decoder) args.push('-c:v', decoder);
+    if (from > lead) {
+      if (decoder) args.push('-noaccurate_seek');
+      args.push('-ss', seconds(from - lead));
+    }
+    // With -noaccurate_seek, -t includes the frames before -ss. Let trim
+    // stop decoding instead, otherwise a long keyframe interval freezes cuts.
+    if (!decoder || from === lead) args.push('-t', seconds(stop + 2));
+  }
+  args.push('-i', input.path);
+  // WebM usually timestamps 30 fps material in whole milliseconds. Quantize
+  // to the nearest frame rather than delaying each 67 ms boundary one frame.
+  const clock = 'fps=30:start_time=0:round=' + (decoder ? 'near' : 'up') + ':eof_action=pass,' +
+    'tpad=stop_mode=clone:stop=' + (still ? frames : decoder ? stop : 2) +
+    ',trim=start_frame=' + lead + ':end_frame=' + stop + ',setpts=PTS-STARTPTS';
+  return { video, clock, lead, stop, hasAlpha: !!decoder || /^(yuva|rgba|argb|bgra|gbrap)/.test(video?.pix_fmt ?? '') };
+}
+
+function resize(transform: Transform, stream: VideoStream | undefined, alpha: boolean, opacity = 1) {
+  const w = 2 * Math.round(width * transform.scale / 2);
+  const h = 2 * Math.round(height * transform.scale / 2);
+  // Fit uses display aspect ratio after rotation and sample aspect correction.
+  // Fill clips the source to the same 9:16 box as the preview before scaling.
+  const size = transform.fit === 'contain'
+    ? "scale='max(2,2*round(min(" + w + "," + h + "*dar)/2))':'max(2,2*round(min(" + h + "," + w + "/dar)/2))'"
+    : "crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)',scale=" + w + ':' + h;
+  const hdr = stream?.color_transfer === 'arib-std-b67' || stream?.color_transfer === 'smpte2084';
+  const colour = hdr
+    ? ',zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=tv'
+    : ':out_range=tv:out_color_matrix=bt709';
+  return size + colour + ',setsar=1,format=' + (alpha ? 'yuva420p' : 'yuv420p') +
+    (opacity < 1 ? ',lut=a=val*' + opacity : '');
+}
+
 async function shot(
   bin: string, dir: string, source: Sources, clip: TimelineClip, index: number, layer: ReturnType<typeof layerWriter>,
 ): Promise<string> {
   const input = source(clip.assetId);
   const frames = clip.outFrame - clip.inFrame;
   const still = clip.kind === 'image';
-  // A 30 fps cut can land between two camera frames. Seek with preroll,
-  // resample on the editor clock, then trim video and audio together. An
-  // exact input seek would discard the currently visible frame at 24/25 fps.
-  const lead = still ? 0 : Math.min(fps, clip.inFrame);
-  const stop = lead + frames;
-  const streams = input.probe?.raw.streams as { codec_type: string; color_transfer?: string }[] | undefined;
-  const video = streams?.find(v => v.codec_type === 'video');
-  if (!still && (!video || (input.probe?.durationSeconds ?? 0) * fps + 2 < clip.outFrame)) {
-    throw new Error('Missing or insufficient footage at shot ' + (index + 1));
+  const args: string[] = [];
+  const { video, clock, lead, stop, hasAlpha } = movie(args, input, clip.inFrame, frames, still, 'shot ' + (index + 1));
+  const transform = clip.transform ?? centred;
+  const composite = hasAlpha || transform.fit === 'contain' || transform.scale !== 1 ||
+    transform.x !== centred.x || transform.y !== centred.y;
+  const graph = ['[0:V:0]' + clock + ',' + resize(transform, video, composite) + (composite ? '[main]' : '[v0]')];
+  if (composite) {
+    graph.push('color=black:s=1080x1920:r=30,trim=end_frame=' + frames + '[matte]');
+    graph.push('[matte][main]overlay=' + position(transform) + ':shortest=1[v0]');
   }
-  const args = ['-threads', '3', '-protocol_whitelist', 'file'];
-  if (still) args.push('-framerate', String(fps));
-  else args.push('-ss', seconds(clip.inFrame - lead), '-t', seconds(stop + 2));
-  args.push('-i', input.path);
-  const hdr = video?.color_transfer === 'arib-std-b67' || video?.color_transfer === 'smpte2084';
-  const scale = hdr
-    ? 'scale=1080:1920,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=tv'
-    : 'scale=1080:1920:out_range=tv:out_color_matrix=bt709';
-  const graph = [
-    '[0:V:0]fps=30:start_time=0:round=up:eof_action=pass,' +
-      'tpad=stop_mode=clone:stop=' + (still ? frames : 2) + ',trim=start_frame=' + lead +
-      ':end_frame=' + stop + ',setpts=PTS-STARTPTS,' +
-      "crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)'," + scale + ',setsar=1,format=yuv420p[v0]',
-  ];
   for (const [j, cue] of clip.overlays.entries()) {
+    if (cue.video && cue.assetId) {
+      const v = cue.video;
+      const film = movie(args, source(cue.assetId), v.inFrame, cue.end - cue.start, false, 'video layer ' + (j + 1));
+      graph.push('[' + (j + 1) + ':V:0]' + film.clock + '+' + cue.start + ',' +
+        resize({ ...v, fit: 'contain' }, film.video, true, v.opacity) + '[layer' + j + ']');
+      // trim + setpts above defines the exact window. A second enable
+      // condition drops frames on FFmpeg 6 when the inputs start apart.
+      graph.push('[v' + j + '][layer' + j + ']overlay=' + position(v) +
+        ':eof_action=pass:repeatlast=0[v' + (j + 1) + ']');
+      continue;
+    }
     const { file, top } = await layer(cue);
     args.push('-threads', '1', '-protocol_whitelist', 'file', '-i', file);
     graph.push('[' + (j + 1) + ':v]scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuva420p[layer' + j + ']');
@@ -206,16 +267,27 @@ async function assemble(
   const args = ['-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1', '-i', 'cuts.txt'];
   const graph = ['[0:a:0]asetpts=N/SR/TB[base]'];
   const inputs = ['[base]'];
-  for (const track of timeline.audio) {
+  // Mix original video cues once on the Reel clock. Mixing their projected
+  // pieces independently would restart AAC/Opus decoders at every cut.
+  const sound = getTimelineLayers(timeline).flatMap(o => {
+    if (!o.video?.volume || !o.assetId || !source(o.assetId).probe?.hasAudio) return [];
+    return [{ assetId: o.assetId, name: o.text, start: o.start, end: o.end,
+      volume: o.video.volume, inFrame: o.video.inFrame }];
+  });
+  for (const track of [...timeline.audio, ...sound]) {
     if (!track.volume) continue;
     const asset = source(track.assetId);
     if (!asset.probe?.hasAudio) throw new Error('Missing audio for ' + track.name);
     const i = inputs.length;
     const samples = samplesPerFrame * (track.end - track.start);
-    args.push('-protocol_whitelist', 'file', '-ss', seconds(track.inFrame),
-      '-t', seconds(track.end - track.start), '-i', asset.path);
-    graph.push('[' + i + ':a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=end_sample=' +
-      samples + ',asetpts=N/SR/TB,volume=' + track.volume + ',adelay=' +
+    const seek = asset.probe.durationSeconds == null ? 0 : track.inFrame;
+    const skip = track.inFrame - seek;
+    args.push('-threads', '1', '-vn', '-protocol_whitelist', 'file');
+    if (seek) args.push('-ss', seconds(seek));
+    args.push('-t', seconds(skip + track.end - track.start), '-i', asset.path);
+    graph.push('[' + i + ':a:0]aresample=48000:first_pts=0,aformat=channel_layouts=stereo,atrim=start_sample=' +
+      skip * samplesPerFrame + ':end_sample=' + (skip * samplesPerFrame + samples) +
+      ',asetpts=N/SR/TB,volume=' + track.volume + ',adelay=' +
       samplesPerFrame * track.start + 'S:all=1[a' + i + ']');
     inputs.push('[a' + i + ']');
   }
@@ -232,7 +304,8 @@ async function assemble(
 
 /** Render the same frame windows as the Studio player, without a legacy outro or clip cap. */
 export async function renderTimeline(input: TimelineInput) {
-  const timeline = projectTimelineLayers(parseTimeline(input.timeline));
+  const draft = parseTimeline(input.timeline);
+  const timeline = projectTimelineLayers(draft);
   const { bin } = resolveFfmpegBin(false);
   return withTempDir('fr94-timeline-', async dir => {
     const source = await readSources({ ...input, timeline }, dir);
@@ -243,7 +316,7 @@ export async function renderTimeline(input: TimelineInput) {
       await input.onProgress?.(progressForEncode(i + 1, timeline.clips.length));
     }
     await input.onProgress?.(progressForStage('concat'));
-    const out = await assemble(bin, dir, timeline, source, files);
+    const out = await assemble(bin, dir, draft, source, files);
     const check = await probeVideo(out);
     const [video] = check.raw.streams as { nb_frames?: string; side_data_list?: { rotation?: number }[] }[];
     if (check.width !== width || check.height !== height || !check.hasAudio ||

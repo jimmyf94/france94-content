@@ -15,7 +15,7 @@ export const maxDuration = 60;
 // No fan-out to Drive for thumbnails. The browser requests only visible posters.
 export async function GET(req: NextRequest, { params }: ReelContext) {
   const { id } = await params;
-  const denied = await reviewAccess(req, id);
+  const denied = await reviewAccess(req, id === 'new' ? undefined : id);
   if (denied) return denied;
   const sp = req.nextUrl.searchParams;
   const type = sp.get('type') || '';
@@ -26,7 +26,7 @@ export async function GET(req: NextRequest, { params }: ReelContext) {
   }
   try {
     const db = getSupabaseServiceRole();
-    await loadTimelineReel(db, id);
+    if (id !== 'new') await loadTimelineReel(db, id);
     let query = db.from('content_assets').select(TIMELINE_ASSET_COLUMNS)
       .eq('status', 'processed').not('drive_file_id', 'is', null)
       .or('hard_locked.is.null,hard_locked.eq.false')

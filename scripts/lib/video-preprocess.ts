@@ -183,6 +183,8 @@ export async function probeVideo(filePath: string): Promise<ProbeResult> {
   const { stdout } = await runProcess(requireFfprobe(), [
     '-v',
     'error',
+    '-protocol_whitelist',
+    'file',
     '-show_streams',
     '-show_format',
     '-of',

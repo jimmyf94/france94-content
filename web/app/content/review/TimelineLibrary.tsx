@@ -7,7 +7,7 @@ import styles from './TimelineLibrary.module.css';
 
 type Props = {
   candidateId: string;
-  mode: 'replace' | 'insert' | 'audio' | 'graphic';
+  mode: 'replace' | 'insert' | 'audio' | 'graphic' | 'video';
   onPick: (source: TimelineSource) => void;
   onClose: () => void;
   offline?: boolean;
@@ -18,7 +18,7 @@ type Kind = TimelineSource['kind'];
 
 const duration = (item: Item) => item.kind === 'image' ? 'Photo' : (item.sourceFrames / TIMELINE_FPS).toFixed(1) + 's';
 const thumbnail = (item: Item) => item.kind === 'video' ? assetVideoPosterUrl(item.assetId) : assetImageStillUrl(item.assetId);
-const label = { replace: 'Replace shot', insert: 'Insert shot', audio: 'Add audio', graphic: 'Add graphic' };
+const label = { replace: 'Replace shot', insert: 'Insert shot', audio: 'Add audio', graphic: 'Add graphic', video: 'Add video layer' };
 
 async function request<T>(url: string, init: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -118,7 +118,7 @@ function Audition({ item, mode, onPick, back }: {
         <button type="button" className={styles.secondary} onClick={back}>Back</button>
         <button type="button" className={styles.primary} onClick={() => {
           const { assetId, name, kind, sourceFrames } = item;
-          onPick({ assetId, name, kind, sourceFrames });
+          onPick({ assetId, name, kind, sourceFrames, mimeType:item.mimeType });
         }}>{label[mode]}</button>
       </div>
     </div>
@@ -140,12 +140,12 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
   const [revision, setRevision] = useState(0);
   const file = useRef<HTMLInputElement>(null);
   const url = '/api/content-review/candidates/' + encodeURIComponent(candidateId) + '/timeline/assets';
-  const accept = audio ? '.mp3,.m4a,.wav' : graphic ? '.jpg,.jpeg,.png' : '.mp4,.mov,.jpg,.jpeg,.png';
+  const accept = audio ? '.mp3,.m4a,.wav' : graphic ? '.jpg,.jpeg,.png' : mode==='video' ? '.mp4,.mov,.webm' : '.mp4,.mov,.webm,.jpg,.jpeg,.png';
 
   async function upload(f: File) {
     setError('');
     if (!f.size || !accept.split(',').some(ext => f.name.toLowerCase().endsWith(ext))) {
-      setError(audio ? 'Choose an MP3, M4A or WAV file.' : graphic ? 'Choose a JPG or PNG file.' : 'Choose an MP4, MOV, JPG or PNG file.');
+      setError('Choose a supported file (' + accept.replaceAll(',', ', ') + ').');
       return;
     }
     if (!offline && f.size > 4 * 1024 * 1024) return setError('Choose audio up to 4 MiB.');
@@ -175,7 +175,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
         <div className={styles.filters}>
           <input type="search" aria-label="Search media" placeholder={audio ? 'Search audio' : 'Search by name, scene or place'}
             value={query} maxLength={100} onChange={e => setQuery(e.target.value)} />
-          {!audio && !graphic && <div className={styles.kinds}>
+          {!audio && !graphic && mode!=='video' && <div className={styles.kinds}>
             {(['video', 'image'] as const).map(kind => <button key={kind} type="button"
               onClick={() => setType(kind)} aria-pressed={type === kind}>{kind === 'video' ? 'Videos' : 'Photos'}</button>)}
           </div>}
@@ -192,7 +192,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
           <button type="button" className={styles.secondary} disabled={busy} onClick={() => file.current?.click()}>
             {busy ? 'Uploading…' : audio ? 'Upload audio' : 'Import from device'}
           </button>
-          <small>{audio ? 'MP3, M4A, WAV' + (offline ? '' : ' · up to 4 MiB') : graphic ? 'JPG, PNG' : 'MP4, MOV, JPG, PNG'}</small>
+          <small>{audio ? 'MP3, M4A, WAV' + (offline ? '' : ' · up to 4 MiB') : graphic ? 'JPG, PNG' : mode==='video'?'MP4, MOV, WebM':'MP4, MOV, WebM, JPG, PNG'}</small>
         </div>}
       </div>
     </section>

@@ -20,7 +20,7 @@ const duration=(p:PresetDraft)=>Math.max(...p.layers.map(o=>o.end));
 const message=(error:unknown)=>error instanceof Error ? error.message : 'Could not open presets.';
 const font=(o:TimelineOverlay)=>FONT_CATALOG.find(f=>f.id===(o.font??'sans'))?.name??'Uploaded font';
 const details=(o:TimelineOverlay)=>o.kind==='text'?font(o)+' · '+o.size+' px':
-  o.gradient?'Gradient · '+o.gradient.extent+'%':o.imageBox?'Image':'Artwork';
+  o.gradient?'Gradient · '+o.gradient.extent+'%':o.video?'Video':o.imageBox?'Image':'Artwork';
 
 async function request<T>(path:string,method='GET',body?:PresetDraft):Promise<T>{
   const res=await fetch(path,{method,cache:'no-store',credentials:'same-origin',
@@ -36,7 +36,7 @@ function Sample({cue:o}:{cue:TimelineOverlay}){
     textShadow:o.outline?'0 0 2px '+o.outline:undefined}}>
     {o.kind==='text'?<FontSample id={o.font??'sans'} weight={o.weight} italic={o.italic}/>:
       o.kind==='gradient'?<GradientPreview cue={o} visible/>:
-      <img alt="" loading="lazy" src={'/api/content-assets/'+o.assetId+'/thumb'}/>}
+      <img alt="" loading="lazy" src={'/api/content-assets/'+o.assetId+(o.video?'/poster':'/thumb')}/>}
   </span>;
 }
 

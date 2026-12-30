@@ -392,6 +392,11 @@ export function ContentNav() {
         </div>
 
         <div className="flex min-w-0 items-center justify-end gap-1 lg:ml-auto">
+          {(showReviewToolbar || assetsActive) && (
+            <Link href="/content/review/new" className="shrink-0 rounded-md bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-black hover:brightness-110">
+              + New Reel
+            </Link>
+          )}
           <IngestQueueControl />
           {showReviewToolbar && (
             <div className="hidden shrink-0 items-center gap-1 lg:flex">

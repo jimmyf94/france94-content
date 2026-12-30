@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   clipAt, clipFrames, getTimelineLayers, MAX_TIMELINE_FRAMES, parseTimeline, TIMELINE_FPS,
-  timelineFrames, timelineOverlaySchema, updateTimelineLayer, validateOverlay,
+  timelineFrames, timelineOverlaySchema, updateTimelineLayer, validateOverlay, validateVideoOverlap,
   type ReelTimeline, type TimelineOverlay,
 } from './reel-timeline.js';
 
@@ -34,6 +34,7 @@ export function parsePresetDraft(input: unknown): PresetDraft {
     if (ids.has(layer.id)) throw new Error('Choose each layer only once.');
     ids.add(layer.id);
   }
+  validateVideoOverlap(layers);
   const first = Math.min(...layers.map(o => o.start));
   return { name, kind, layers: layers.map((o, i) => ({
     ...o, id: 'layer-' + (i + 1),
@@ -47,7 +48,7 @@ export function makePreset(t: ReelTimeline, ids: string[], kind: PresetDraft['ki
   // Keep the original stacking order, regardless of which layer was picked first.
   const layers = getTimelineLayers(t).filter(o => selection.has(o.id));
   if (selection.size !== ids.length || layers.length !== ids.length) {
-    throw new Error('Select existing text, gradient or graphic layers once each.');
+    throw new Error('Select existing text, video, gradient or graphic layers once each.');
   }
   return parsePresetDraft({ name, kind, layers });
 }

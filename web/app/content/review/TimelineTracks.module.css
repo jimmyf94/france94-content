@@ -211,6 +211,7 @@
   box-shadow: 0 0 6px #f59e0b9c;
   z-index: 3;
 }
+.row[data-track="videos"] { --ink: #c3eaff; --fill: #153f60; --edge: #4589b5; }
 .row[data-track="titles"] { --ink: #d7cdff; --fill: #3a315a; --edge: #665294; }
 .row[data-track="gradients"] { --ink: #cce6ff; --fill: #1d385a; --edge: #426d9d; }
 .row[data-track="audio"] { --ink: #9af4df; --fill: #12443e; --edge: #226e64; }

@@ -13,6 +13,9 @@ import { DEFAULT_GRADIENT } from '@fr94/reel-gradient';
 import { GradientInspector } from './TimelineGradient';
 import { TimelineTracks } from './TimelineTracks';
 import { TimelineLibrary } from './TimelineLibrary';
+import { TimelineImport } from './TimelineImport';
+import { centered, changeVideoOrder, insertMedia, type Insertion } from '@/lib/reel-insert';
+import type { TransformChange } from './TimelineTransform';
 import { TimelinePreview } from './TimelinePreview';
 import { TextStyleFields } from './TimelineText';
 import css from './TimelineEditor.module.css';
@@ -27,7 +30,7 @@ type RenderJob = {
 };
 type Reel = {id:string; title:string|null};
 type Props = {candidateId:string; offline?:boolean; reels?:Reel[]; onExit?:()=>void};
-type Picker = 'replace'|'insert'|'audio'|'graphic';
+type Picker = 'replace'|'insert'|'audio'|'graphic'|'video';
 type Edit = {timeline: ReelTimeline; selected: string; frame: number};
 const uid = () => crypto.randomUUID();
 const seconds = (f:number) => (f/30).toFixed(2);
@@ -83,7 +86,7 @@ function TimeField({name,value,min,max,onSet}:{name:string;value:number;min:numb
 
 function Range({name,value,min,max,onSet,unit=''}:{name:string;value:number;min:number;max:number;onSet:(v:number)=>void;unit?:string}) {
   return <label className={css.range}><span>{name}<output>{value}{unit}</output></span>
-    <input type="range" min={min} max={max} value={value} onChange={e=>onSet(Number(e.target.value))}/></label>;
+    <input type="range" aria-label={name} min={min} max={max} value={value} onChange={e=>onSet(Number(e.target.value))}/></label>;
 }
 
 function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {snapshot:Snapshot;title:string}) {
@@ -121,6 +124,8 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const clip=t.clips[index];
   const start=startOf(t,index);
   const cue=layers.find(o=>o.id===selected);
+  const videos=t.layers?.filter(o=>o.kind==='video')??[];
+  const videoIndex=videos.findIndex(o=>o.id===selected);
   const track=current.audio.find(a=>a.id===selected);
   const dirty=useMemo(()=>JSON.stringify(t)!==JSON.stringify(saved.timeline),[t,saved.timeline]);
   const canSplit=!drag&&!busy&&canSplitSelection(t,selected,frame);
@@ -232,6 +237,14 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     if(phase==='preview')setDrag({timeline:next,frame});
     else apply(next);
   }
+  const transform:TransformChange=(value,phase)=>{
+    if(phase!=='preview')setDrag(null);
+    if(phase==='cancel'||busy)return;
+    const next=cue?.video?updateTimelineLayer(t,{...cue,video:{...cue.video,...value}}):
+      {...t,clips:t.clips.map(c=>c.id===selected?{...c,transform:{...c.transform,...value}}:c)};
+    if(phase==='preview')setDrag({timeline:next,frame});
+    else apply(next);
+  };
   function editLayer(key:string,action:LayerAction,delta:number,preview=false){
     if(!preview)setDrag(null);
     if(busy)return;
@@ -282,27 +295,19 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   }
   function addText(){addLayer({kind:'text',text:'New title',y:1120,font:'poppins',weight:700});}
   function addGradient(){addLayer({kind:'gradient',text:'Gradient',gradient:{...DEFAULT_GRADIENT}});}
+  function insert(items:Insertion[]){
+    const edit=insertMedia(t,items,index,frame);
+    apply(edit.timeline,edit.selected,edit.frame);
+    setPicker(null);setMobilePanel(false);
+  }
   function pick(source:TimelineSource) {
-    if(picker==='graphic'){
-      if(source.kind!=='image'){setError('Choose an image for a graphic layer.');return;}
-      addLayer({kind:'graphic',text:source.name.slice(0,400)||'Graphic',assetId:source.assetId,
-        imageBox:{x:540,y:960,width:600,opacity:1}});
-      return;
-    }else if(source.kind==='audio'){
-      const a:TimelineAudio={id:uid(),assetId:source.assetId,name:source.name,start:frame,end:Math.min(n,frame+source.sourceFrames),
-        inFrame:0,volume:0.65,sourceFrames:source.sourceFrames};
-      apply({...t,audio:[...t.audio,a]},a.id);
-    }else if(picker==='replace'){
+    if(picker==='replace'){
       const shorter=source.sourceFrames<clipFrames(clip);
       if(shorter&&!confirm('This clip is shorter. Shorten this shot to '+seconds(source.sourceFrames)+'s?'))return;
       apply(replaceShot(t,clip.id,source),clip.id,start);
     }else{
-      const length=Math.min(source.sourceFrames,source.kind==='image'?90:150,MAX_TIMELINE_FRAMES-n);
-      if(length<1){setError('Trim the Reel before adding another shot.');return;}
-      const added:TimelineClip={id:uid(),assetId:source.assetId,name:source.name,kind:source.kind,
-        inFrame:0,outFrame:length,sourceFrames:source.sourceFrames,volume:t.audio.length?0:1,overlays:[]};
-      const next=[...t.clips];next.splice(index+1,0,added);
-      apply(setClips(t,next),added.id,start+clipFrames(clip));
+      try{insert([{source,role:picker==='graphic'||picker==='audio'||picker==='video'?picker:'shot'}]);}
+      catch(e){setError(describe(e));return;}
     }
     setPicker(null);setMobilePanel(false);
   }
@@ -326,7 +331,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
 
   useEffect(()=>{
     function key(e:KeyboardEvent) {
-      if(e.defaultPrevented||busy||e.isComposing||e.target instanceof HTMLInputElement&&e.target.type!=='range'||e.target instanceof HTMLTextAreaElement||
+      if(e.defaultPrevented||busy||e.isComposing||document.querySelector('dialog[open]')||e.target instanceof HTMLInputElement&&e.target.type!=='range'||e.target instanceof HTMLTextAreaElement||
         e.target instanceof HTMLSelectElement||e.target instanceof HTMLElement&&e.target.isContentEditable)return;
       if(e.key==='Escape'){setPicker(null);setMobilePanel(false);return;}
       if(picker||drag)return;
@@ -375,7 +380,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       <main className={css.stage}>
         <div className={css.picture}>
           <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}
-            selectedId={picker||busy?'':selected} onBoxResize={resizeBox}/>
+            selectedId={picker||busy?'':selected} onBoxResize={resizeBox} onTransform={transform}/>
         </div>
         <div className={css.transport}>
           <button title="Previous frame" aria-label="Previous frame" onClick={()=>seek(frame-1)}>‹</button>
@@ -398,8 +403,11 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
             <button onClick={()=>presets('component')}>Save component</button>
             <button onClick={()=>presets('presets')}>Presets</button>
           </div>}
-          {(!cue||cue.kind==='graphic')&&<h2>{track?.name||cue?.text||clip.name}</h2>}
-          {cue?<TitleInspector key={cue.id} cue={cue} length={n} patch={patchCue} />:
+          {(!cue||cue.kind==='graphic'||cue.video)&&<h2>{track?.name||cue?.text||clip.name}</h2>}
+          {cue?.video?<VideoInspector key={cue.id} cue={cue} length={n} patch={patchCue}
+            trim={(edge,d)=>editLayer(cue.id,edge,d)} position={videoIndex} count={videos.length}
+            reorder={dir=>apply(changeVideoOrder(t,selected,dir))}/>:
+           cue?<TitleInspector key={cue.id} cue={cue} length={n} patch={patchCue} />:
            track?<AudioInspector key={track.id} track={track} length={n} patch={patchSound}
              trim={(edge,d)=>editLayer(track.id,edge,d)} />:
             <>
@@ -423,9 +431,11 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
               </div>
               {clip.kind==='video'&&<Range name="Shot volume" unit="%" min={0} max={100} value={Math.round(volume*100)}
                 onSet={v=>patchClip({volume:v/100},clip.id,'level-'+clip.id)}/>}
+              <TransformFields shot value={current.clips[index]?.transform??centered}
+                change={(v,key)=>patchClip({transform:v},clip.id,key?clip.id+key:'')}/>
               <h3>Layers <span>{projected.clips[index].overlays.length}</span></h3>
               {projected.clips[index].overlays.map(o=><button key={o.id} className={css.layer} onClick={()=>{seek(start+o.start);select(o.id);}}>
-                <b>{o.kind==='text'?'T':o.kind==='gradient'?'◒':'◩'}</b>{o.text||'Graphic'}</button>)}
+                <b>{o.kind==='text'?'T':o.kind==='gradient'?'◒':o.video?'▶':'◩'}</b>{o.text||'Graphic'}</button>)}
               <button onClick={addText}>＋ Text at playhead</button>
             </>}
           {(track||cue)&&<button onClick={()=>select(clip.id)}>Back to shot</button>}
@@ -443,7 +453,9 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         aria-keyshortcuts="Meta+V Control+V">Paste</button>
       <button onClick={split} title={canSplit?'Split selected '+splitTarget+' at playhead (S)':'Position the playhead inside the selected '+splitTarget}
         disabled={!canSplit}>Split {splitTarget}</button>
+      {!offline&&<TimelineImport disabled={!!busy||!!drag} onOpen={pause} onInsert={insert}/>}
       <button disabled={t.clips.length>=40||n>=MAX_TIMELINE_FRAMES} onClick={()=>browse('insert')}>＋ Shot</button>
+      <button onClick={()=>browse('video')}>＋ Video layer</button>
       <button onClick={addText}>＋ Text</button>
       <button onClick={addGradient}>＋ Gradient</button>
       <button onClick={()=>browse('graphic')}>＋ Graphic</button>
@@ -462,6 +474,48 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       onLayerCancel={()=>setDrag(null)}
       posterUrl={id=>src(t.clips.find(c=>c.assetId===id)!)}/>
   </div>;
+}
+
+type Transform = NonNullable<TimelineClip['transform']>;
+function TransformFields({value:v,change,shot}:{value:Transform;shot?:boolean;change:(v:Transform,key?:string)=>void}){
+  return <>
+    <h3>Framing <button onClick={()=>change({...centered})}>Reset</button></h3>
+    {shot&&<div className={css.presetActions}>
+      <button aria-pressed={v.fit!=='contain'} onClick={()=>change({...centered,fit:'cover'})}>Fill frame</button>
+      <button aria-pressed={v.fit==='contain'} onClick={()=>change({...centered,fit:'contain'})}>Fit inside</button>
+    </div>}
+    <Range name="Scale" unit="%" min={10} max={300} value={Math.round(v.scale*100)}
+      onSet={scale=>change({...v,scale:scale/100},'scale')}/>
+    <Range name="Horizontal position" min={0} max={1080} value={v.x} onSet={x=>change({...v,x},'x')}/>
+    <Range name="Vertical position" min={0} max={1920} value={v.y} onSet={y=>change({...v,y},'y')}/>
+    <p>Drag the picture to move it. Pull a corner to resize.</p>
+  </>;
+}
+
+function VideoInspector({cue,length,patch,trim,position,count,reorder}:{
+  cue:TimelineOverlay;length:number;patch:(p:Partial<TimelineOverlay>,batch?:string)=>void;
+  trim:(edge:'in'|'out',d:number)=>void;position:number;count:number;reorder:(dir:1|-1)=>void;
+}){
+  const v=cue.video!;
+  return <>
+    {count>1&&position>=0&&<div className={css.presetActions}>
+      <button disabled={position===0} onClick={()=>reorder(-1)}>Send backward</button>
+      <button disabled={position===count-1} onClick={()=>reorder(1)}>Bring forward</button>
+    </div>}
+    <TransformFields value={{x:v.x,y:v.y,scale:v.scale}} change={(value,k)=>patch({video:{...v,...value}},k?cue.id+k:'')}/>
+    <Range name="Opacity" min={0} max={100} unit="%" value={Math.round(v.opacity*100)}
+      onSet={opacity=>patch({video:{...v,opacity:opacity/100}},cue.id+'opacity')}/>
+    <Range name="Layer volume" min={0} max={100} unit="%" value={Math.round(v.volume*100)}
+      onSet={volume=>patch({video:{...v,volume:volume/100}},cue.id+'volume')}/>
+    <div className={css.fields}>
+      <TimeField name="Start in Reel · s" value={cue.start} min={Math.max(0,cue.start-v.inFrame)}
+        max={cue.end-1} onSet={s=>trim('in',s-cue.start)}/>
+      <TimeField name="End in Reel · s" value={cue.end} min={cue.start+1}
+        max={Math.min(length,cue.start+v.sourceFrames-v.inFrame)} onSet={s=>trim('out',s-cue.end)}/>
+      <TimeField name="Source in · s" value={v.inFrame} min={0} max={v.sourceFrames-1}
+        onSet={inFrame=>patch({video:{...v,inFrame},end:Math.min(cue.end,cue.start+v.sourceFrames-inFrame)})}/>
+    </div>
+  </>;
 }
 
 function TitleInspector({cue,length,patch}:{cue:TimelineOverlay;length:number;patch:(p:Partial<TimelineOverlay>,batch?:string)=>void}){

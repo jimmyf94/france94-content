@@ -1,0 +1,15 @@
+.trigger,.dialog button,.dialog select { border:1px solid var(--border); background:var(--surface-2,#232329); padding:7px 12px; font-size:12px; border-radius:6px; cursor:pointer; font-weight:600; color:var(--text); white-space:nowrap; }
+.drop { position:fixed; z-index:2000; inset:12px; display:grid; place-content:center; pointer-events:none; font-size:24px; font-weight:700; color:white; background:#0b0b0ddb; border:2px dashed var(--accent); border-radius:16px; }
+.dialog { margin:auto; width:min(520px,96vw); background:var(--surface); color:var(--text); border:1px solid var(--border); padding:22px; border-radius:14px; box-shadow:0 20px 60px #0006; }
+.dialog::backdrop { background:#000a; }
+.dialog h2 { font-size:18px; font-weight:650; }
+.dialog p { margin:10px 0; color:var(--muted); font-size:13px; line-height:1.55; }
+.dialog p[role="alert"] { color:#fca5a5; }
+.list { max-height:40vh; overflow-y:auto; }
+.row { display:flex; align-items:center; gap:10px; font-size:12px; border-block-start:1px solid var(--border); padding:12px 0; }
+.row div { flex:1; min-width:0; }
+.row strong { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row small { color:var(--muted); }
+.dialog footer { display:flex; justify-content:space-between; margin-top:16px; }
+.dialog footer button:last-child,.trigger { background:var(--accent); color:#171717; }
+.dialog button:disabled,.trigger:disabled { opacity:.55; cursor:default; }

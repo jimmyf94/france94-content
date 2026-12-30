@@ -41,7 +41,7 @@ export async function PATCH(req: NextRequest, { params }: ReelContext) {
     const conflict = 'The Reel changed in another session. Reload the latest draft.';
     if (input.data.timelineRevision !== state.timelineRevision) throw new TimelineError(conflict, 409);
     const timeline = asTimeline(input.data.timeline);
-    await checkTimelineSources(db, timeline);
+    const sources = await checkTimelineSources(db, timeline);
     const timelineRevision = randomUUID();
     const reel_instructions = {
       ...row.reel_instructions,
@@ -52,9 +52,11 @@ export async function PATCH(req: NextRequest, { params }: ReelContext) {
     };
     const now = new Date().toISOString();
     // Compare-and-swap also guards the first conversion of a legacy clip reel
-    // and concurrent approval. Keep the original media as a fallback/reference.
+    // and concurrent approval. Only manual Studio drafts track the current cut
+    // in the source arrays. Generated candidates keep their original sources.
     let update = db.from('post_candidates')
-      .update({ reel_instructions, updated_at: now, cover_thumbnail_url: null })
+      .update({ reel_instructions, updated_at: now, cover_thumbnail_url: null,
+        ...(row.reel_instructions?.origin === 'studio-editor' ? sources : {}) })
       .eq('id', id).eq('updated_at', row.updated_at).eq('status', row.status)
       .is('publishing_job_id', null).is('ready_to_publish_at', null);
     const currentRevision = 'reel_instructions->>timelineRevision';

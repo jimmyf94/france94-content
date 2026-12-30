@@ -52,6 +52,7 @@ export async function GET(
     const headers = new Headers();
     const rh = gRes.headers;
     const pick = (name: string) => {
+      if ('get' in rh && typeof rh.get === 'function') return rh.get(name) ?? undefined;
       const v = rh[name as keyof typeof rh];
       return typeof v === 'string' ? v : undefined;
     };
@@ -67,6 +68,7 @@ export async function GET(
 
     headers.set('Accept-Ranges', pick('accept-ranges') ?? 'bytes');
     headers.set('Cache-Control', 'private, max-age=3600');
+    headers.set('X-Content-Type-Options', 'nosniff');
 
     const status = typeof gRes.status === 'number' ? gRes.status : 200;
     const nodeStream = gRes.data as Readable;
