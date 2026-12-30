@@ -76,6 +76,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   }
 
   const rowAny = row as unknown as Record<string, unknown>;
+  const timeline = (rowAny.reel_instructions as {timeline?: unknown} | null)?.timeline;
   const sourceAssetIds = asStringArray(rowAny.source_asset_ids);
   if (sourceAssetIds.length === 0) {
     return NextResponse.json(
@@ -115,7 +116,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     caption_en: (rowAny.caption_en as string | null) ?? null,
     hashtags: Array.isArray(rowAny.hashtags) ? (rowAny.hashtags as string[]) : null,
     story_frames: rowAny.story_frames ?? null,
-    reel_instructions: rowAny.reel_instructions ?? null,
+    reel_instructions: timeline ? {} : rowAny.reel_instructions ?? null,
     carousel_slides: rowAny.carousel_slides ?? null,
     static_post_instructions: rowAny.static_post_instructions ?? null,
     priority_score: (rowAny.priority_score as number | null) ?? null,
@@ -156,7 +157,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     caption_en: candidateForLLM.caption_en,
     hashtags: candidateForLLM.hashtags,
     story_frames: candidateForLLM.story_frames,
-    reel_instructions: candidateForLLM.reel_instructions,
+    reel_instructions: rowAny.reel_instructions,
     carousel_slides: candidateForLLM.carousel_slides,
     static_post_instructions: candidateForLLM.static_post_instructions,
     llm_raw: rowAny.llm_raw ?? null,
@@ -167,7 +168,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     typeof rowAny.regeneration_count === 'number' ? rowAny.regeneration_count : 0;
 
   const update: Record<string, unknown> = {
-    post_type: rewritten.post_type,
+    post_type: timeline ? 'reel' : rewritten.post_type,
     title: rewritten.title.trim(),
     hook: rewritten.hook?.trim() || null,
     concept_summary: rewritten.concept_summary?.trim() || null,
@@ -176,10 +177,11 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     caption_en: rewritten.caption_en?.trim() ? rewritten.caption_en.trim() : null,
     hashtags: rewritten.hashtags,
     story_frames: Array.isArray(rewritten.story_frames) ? rewritten.story_frames : [],
-    reel_instructions:
-      rewritten.reel_instructions && typeof rewritten.reel_instructions === 'object'
-        ? rewritten.reel_instructions
-        : {},
+    // Rewrite copy only. Omit the field for timelines so simultaneous edits survive.
+    ...(!timeline ? {
+      reel_instructions: rewritten.reel_instructions && typeof rewritten.reel_instructions === 'object'
+        ? rewritten.reel_instructions : {},
+    } : {}),
     carousel_slides: Array.isArray(rewritten.carousel_slides) ? rewritten.carousel_slides : [],
     static_post_instructions:
       rewritten.static_post_instructions && typeof rewritten.static_post_instructions === 'object'
@@ -203,12 +205,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     updated_at: now,
   };
 
-  const { data: updated, error: updErr } = await supabase
+  let write = supabase
     .from('post_candidates')
     .update(update)
-    .eq('id', id)
-    .select()
-    .maybeSingle();
+    .eq('id', id);
+  if (!timeline) write = write.is('reel_instructions->>timelineRevision', null);
+  const { data: updated, error: updErr } = await write.select().maybeSingle();
 
   if (updErr) {
     console.error('[candidate regenerate] update', updErr);

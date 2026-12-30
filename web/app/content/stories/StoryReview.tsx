@@ -39,8 +39,9 @@ function Queue({ items }: { items: StoryDraft[] }) {
       </div>
       {items.length === 0 && (
         <p className="rounded-xl border border-[var(--border)] p-5 text-sm text-[var(--muted)]">
-          No Stories to review. Drafts appear when a Strava overlay matches a photo or video
-          from the same day and discipline.
+          No Stories to review. Studio matches same-day photos and videos to Strava workouts.
+          If the sport is unclear, it checks the capture time from 15 minutes before the workout
+          to 15 minutes after.
         </p>
       )}
       <ul className="divide-y divide-[var(--border)]">

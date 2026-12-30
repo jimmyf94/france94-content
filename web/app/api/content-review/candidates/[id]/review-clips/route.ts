@@ -83,6 +83,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   }
 
   const reelInstructions = (row as { reel_instructions?: unknown }).reel_instructions;
+  if ((reelInstructions as { timeline?: unknown } | null)?.timeline) {
+    return NextResponse.json({ error: 'Add shots in the timeline.' }, { status: 409 });
+  }
   const version =
     reelInstructions != null &&
     typeof reelInstructions === 'object' &&
@@ -140,6 +143,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       updated_at: now,
     })
     .eq('id', candidateId)
+    .is('reel_instructions->>timelineRevision', null)
     .select(POST_CANDIDATE_DETAIL_COLUMNS)
     .maybeSingle();
 

@@ -682,7 +682,7 @@ export async function applyHookToClipReelCandidate(
   };
   const now = new Date().toISOString();
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('post_candidates')
     .update({
       hook: hookTrim,
@@ -690,9 +690,13 @@ export async function applyHookToClipReelCandidate(
       reel_instructions: mergedReel,
       updated_at: now,
     })
-    .eq('id', candidate.id);
+    .eq('id', candidate.id)
+    .is('reel_instructions->>timelineRevision', null)
+    .select('id')
+    .maybeSingle();
 
   if (error) return { ok: false, error: error.message };
+  if (!updated) return { ok: false, error: 'Reel changed. Reopen it before editing the title.' };
   await markHookLabOptionsByHookText(supabase, candidate.id, [hookTrim], 'applied');
   return { ok: true };
 }

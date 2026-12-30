@@ -30,7 +30,7 @@ export async function DELETE(
   const { data: row, error: readErr } = await supabase
     .from('post_candidates')
     .select(
-      'id, post_type, review_drive_folder_id, source_asset_ids, source_drive_file_ids, story_frames, carousel_slides',
+      'id, post_type, review_drive_folder_id, source_asset_ids, source_drive_file_ids, story_frames, carousel_slides, reel_instructions',
     )
     .eq('id', candidateId)
     .maybeSingle();
@@ -42,6 +42,9 @@ export async function DELETE(
 
   if (!row) {
     return NextResponse.json({ error: 'Candidate not found' }, { status: 404 });
+  }
+  if (row.reel_instructions?.timeline) {
+    return NextResponse.json({ error: 'Remove shots in the timeline to retain the original export.' }, { status: 409 });
   }
 
   const folderId = (row as { review_drive_folder_id?: string | null }).review_drive_folder_id?.trim();

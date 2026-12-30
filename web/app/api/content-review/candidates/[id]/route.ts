@@ -201,6 +201,21 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   const reviewedBy = await getCurrentUserEmail(req);
 
   const supabase = getSupabaseServiceRole();
+  // The timeline editor owns timing and picture layers once a Reel has
+  // a timeline. A stale legacy form must not silently overwrite it.
+  let previousReel: Record<string, unknown> = {};
+  if (reel_instructions !== undefined || re_render === true) {
+    const { data: current, error } = await supabase.from('post_candidates')
+      .select('reel_instructions').eq('id', id).maybeSingle();
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (!current) return NextResponse.json({ error: 'Candidate not found' }, { status: 404 });
+    if (current.reel_instructions && typeof current.reel_instructions === 'object') {
+      previousReel = current.reel_instructions;
+    }
+    if (previousReel.timeline || previousReel.timelineEdited) {
+      return NextResponse.json({ error: 'Edit and render this Reel in the timeline.' }, { status: 409 });
+    }
+  }
 
   if (status === 'approved' && override_collision === true) {
     const { error: ovErr } = await supabase
@@ -241,19 +256,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
 
   let mergedReel: Record<string, unknown> | undefined;
   if (reel_instructions !== undefined) {
-    const { data: existing, error: readErr } = await supabase
-      .from('post_candidates')
-      .select('reel_instructions')
-      .eq('id', id)
-      .maybeSingle();
-    if (readErr) {
-      console.error('[candidate patch] read reel', readErr);
-      return NextResponse.json({ error: readErr.message }, { status: 500 });
-    }
-    const prev =
-      existing?.reel_instructions != null && typeof existing.reel_instructions === 'object'
-        ? (existing.reel_instructions as Record<string, unknown>)
-        : {};
+    const prev = previousReel;
     if (prev.version === 'clips-v1') {
       mergedReel = { ...prev };
       if (reel_instructions.overlay_lines !== undefined) {
@@ -401,12 +404,12 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     update.carousel_slides = reorderResult.carousel_slides;
   }
 
-  const { data, error } = await supabase
+  let write = supabase
     .from('post_candidates')
     .update(update)
-    .eq('id', id)
-    .select(POST_CANDIDATE_DETAIL_COLUMNS)
-    .maybeSingle();
+    .eq('id', id);
+  if (mergedReel !== undefined || re_render === true) write = write.is('reel_instructions->>timelineRevision', null);
+  const { data, error } = await write.select(POST_CANDIDATE_DETAIL_COLUMNS).maybeSingle();
 
   if (error) {
     console.error('[candidate patch]', error);
@@ -522,7 +525,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       c.reel_instructions != null && typeof c.reel_instructions === 'object'
         ? (c.reel_instructions as Record<string, unknown>)
         : null;
-    if (c.post_type === 'reel' && riRaw?.version === 'clips-v1') {
+    if (c.post_type === 'reel' && riRaw?.version === 'clips-v1' && !riRaw.timeline) {
       const ri = normalizeReelSpecOverlay(riRaw, c.hook ?? null);
       const sa = Array.isArray(c.source_asset_ids) ? (c.source_asset_ids as string[]) : [];
       const sd = Array.isArray(c.source_drive_file_ids)
@@ -570,7 +573,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
             ? (c.reel_instructions as Record<string, unknown>)
             : {};
         const ri =
-          riRaw.version === 'clips-v1'
+          !riRaw.timeline && riRaw.version === 'clips-v1'
             ? normalizeReelSpecOverlay(riRaw, c.hook ?? null)
             : riRaw;
         const { data: existingJob } = await supabase

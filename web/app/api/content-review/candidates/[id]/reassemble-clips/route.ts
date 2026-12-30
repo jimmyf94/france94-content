@@ -124,6 +124,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   if (isLockedStatus(candidate.status as string | null)) {
     return NextResponse.json({ error: 'Candidate is locked for publishing' }, { status: 400 });
   }
+  if ((candidate.reel_instructions as { timeline?: unknown } | null)?.timeline) {
+    return NextResponse.json({ error: 'Reorder shots in the timeline.' }, { status: 409 });
+  }
 
   const variantBase = buildVariantBaseFromCandidate({
     id: String(candidate.id),
@@ -193,6 +196,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     .from('post_candidates')
     .update(update)
     .eq('id', id)
+    .is('reel_instructions->>timelineRevision', null)
     .select(POST_CANDIDATE_DETAIL_COLUMNS)
     .maybeSingle();
 

@@ -20,7 +20,9 @@ create table public.workout_route_exports (id bigint, revision uuid, activity_da
 create table public.workout_overlay_gallery (
   id bigint, revision uuid, start_date_local timestamp, distance_m numeric, discipline text, sport_type text
 );
-create table public.strava_activities (id bigint, start_date timestamptz, elapsed_time_s int);
+create table public.strava_activities (
+  id bigint, start_date timestamptz, elapsed_time_s int, start_date_local timestamp, sport_type text
+);
 create table public.content_assets (
   id uuid primary key default gen_random_uuid(), media_type text default 'video', drive_file_id text, suggested_title text,
   metadata_raw jsonb, capture_time timestamptz, activity text default 'bike', quality_score numeric,
@@ -33,6 +35,7 @@ grant select on all tables in schema public to service_role;
 \ir ../migrations/20261217093200_strava_story_orange.sql
 \ir ../migrations/20261217095000_strava_story_publish.sql
 \ir ../migrations/20261220152000_story_options.sql
+\ir ../migrations/20261221190000_story_workout_timing.sql
 
 -- Substitute only the private folder fingerprint inside this transaction.
 do $$ begin
@@ -43,10 +46,12 @@ do $$ begin
   assert (select relrowsecurity from pg_class where oid='public.strava_story_drafts'::regclass);
   assert not has_table_privilege('authenticated','public.strava_story_matches','select');
   assert not has_table_privilege('anon','public.strava_story_drafts','select');
+  assert not has_function_privilege('authenticated','public.story_media_for_workout(text,date,timestamp,timestamptz,numeric,uuid)','execute');
+  assert not has_function_privilege('anon','public.story_media_for_workout(text,date,timestamp,timestamptz,numeric,uuid)','execute');
 end $$;
 
 -- 23:30 UTC yesterday is 00:30 local today. Use relative dates even near midnight.
-insert into strava_activities values (42,current_date-interval '30 min',3600);
+insert into strava_activities values (42,current_date-interval '30 min',3600,current_date+time '00:30','Ride');
 insert into workout_overlay_gallery values (42,gen_random_uuid(),current_date+time '00:30',12000,'bike','Ride');
 insert into workout_route_exports
 select id,revision,current_date,'exported',null,
@@ -64,6 +69,88 @@ insert into content_assets (drive_file_id,capture_time,quality_score) values
 update content_assets set hard_locked=true where drive_file_id='locked';
 update content_assets set activity='run' where drive_file_id='wrong-sport';
 update content_assets set candidate_eligibility='excluded' where drive_file_id='excluded';
+
+-- A 00:30–01:30 swim at UTC+1. Camera EXIF is wall time, video timestamps are UTC.
+savepoint timing;
+update strava_activities set sport_type='Swim';
+update workout_overlay_gallery set discipline='swim',sport_type='Swim';
+delete from content_assets;
+insert into content_assets (drive_file_id,activity,media_type,capture_time,metadata_raw,quality_score) values
+  ('post-swim','travel','image',current_date+time '01:37:50',
+   jsonb_build_object('imageMediaMetadata',jsonb_build_object('time',to_char(current_date,'YYYY:MM:DD')||' 01:37:50')),9),
+  ('in-pool','swim','video',current_date+time '00:20',null,4),
+  ('afternoon','swim','video',current_date+time '13:00',null,10);
+do $$ begin
+  assert (select array_agg(drive_file_id order by ordinality)=array['in-pool','post-swim','afternoon']
+    from story_media_for_workout('swim',current_date,current_date+time '00:30',current_date-interval '30 min',3600,null)
+    with ordinality), 'prefer a clear session match, then nearby media, then other same-day swims';
+  delete from content_assets where activity='swim';
+  assert (select drive_file_id='post-swim' from strava_story_matches), 'EXIF photo 7m50 after a swim';
+  assert not exists (select from story_media_for_workout(null,current_date,current_date+time '00:30',
+    current_date-interval '30 min',3600,null)), 'unsupported workouts cannot take ambiguous media';
+end $$;
+insert into strava_story_drafts (activity_id,asset_id,export_revision,status)
+  select activity_id,asset_id,export_revision,'ready' from strava_story_matches;
+insert into content_assets (drive_file_id,activity,capture_time,quality_score) values
+  ('before','other',current_date-interval '45 min',5), ('after','other',current_date+time '00:45',5),
+  ('too-early','other',current_date-interval '45 min 1 sec',10), ('too-late','other',current_date+time '00:45:01',10),
+  ('undated','travel',null,10), ('different-sport','bike',current_date,10),
+  ('blocked','other',current_date,10), ('review','other',current_date,10), ('excluded','travel',current_date,10),
+  ('archive','other',current_date,10), ('cooldown','other',current_date,10),
+  ('admin','admin',current_date,10), ('ad','sponsor',current_date,10), ('hold','personal',current_date,10);
+update content_assets set hard_locked=true where drive_file_id='blocked';
+update content_assets set needs_full_video_review=true where drive_file_id='review';
+update content_assets set candidate_eligibility='excluded' where drive_file_id='excluded';
+update content_assets set publish_recommendation='archive' where drive_file_id='archive';
+update content_assets set publish_recommendation='needs_human_review' where drive_file_id='hold';
+update content_assets set reuse_allowed_after=now()+interval '1 day' where drive_file_id='cooldown';
+do $$ begin
+  assert (select array_agg(drive_file_id order by drive_file_id)=array['after','before','post-swim']
+    from strava_story_options), 'only eligible videos within the inclusive 15-minute margins';
+end $$;
+
+-- A later import starts exactly 7m50 after the photo. Never unpin an existing choice.
+insert into strava_activities values (43,current_date+time '00:45:40',1800,current_date+time '01:45:40','Run');
+insert into workout_overlay_gallery values (43,gen_random_uuid(),current_date+time '01:45:40',5000,'run','Run');
+do $$ begin
+  assert (select drive_file_id='post-swim' from strava_story_matches), 'a later tie preserves the draft';
+  update content_assets set hard_locked=true where drive_file_id='post-swim';
+  assert not exists (select from strava_story_matches), 'pinning cannot bypass a lock';
+  update content_assets set hard_locked=false where drive_file_id='post-swim';
+  delete from strava_story_drafts;
+  assert (select array_agg(drive_file_id)=array['before']
+    from story_media_for_workout('swim',current_date,current_date+time '00:30',current_date-interval '30 min',3600,null)),
+    'skip a tie and a clip closer to the run';
+  assert (select array_agg(drive_file_id order by drive_file_id)=array['after','too-late']
+    from story_media_for_workout('run',current_date,current_date+time '01:45:40',current_date+time '00:45:40',1800,null)),
+    'the closer workout gets the clips, neither gets the tied photo';
+  delete from content_assets;
+  insert into content_assets (drive_file_id,activity,capture_time) values ('unclassified',null,current_date+time '00:20');
+  assert exists (select from strava_story_matches where drive_file_id='unclassified');
+  update strava_activities set start_date=current_date+time '00:15',start_date_local=current_date+time '01:15' where id=43;
+  assert not exists (select from strava_story_matches), 'both workouts in progress, no unambiguous owner';
+  delete from content_assets;
+  update workout_overlay_gallery set start_date_local=current_date+time '00:05' where id=42;
+  update strava_activities set start_date=current_date-interval '55 min',start_date_local=current_date+time '00:05' where id=42;
+  insert into content_assets (drive_file_id,activity,capture_time) values ('previous-day','other',current_date-interval '61 min');
+  assert not exists (select from strava_story_matches), 'a close capture still needs the same local date';
+end $$;
+rollback to timing;
+
+-- A virtual world's local clock can differ from the athlete's camera by hours.
+savepoint virtual_clock;
+insert into strava_activities values (44,'2025-01-03 09:56:29+00',3600,'2025-01-03 04:56:29','VirtualRide');
+insert into workout_overlay_gallery values (44,gen_random_uuid(),'2025-01-03 04:56:29',30000,'bike','VirtualRide');
+insert into content_assets (drive_file_id,activity,media_type,capture_time,metadata_raw) values
+  ('paris-photo','other','image','2025-01-03 10:57+00','{"imageMediaMetadata":{"time":"2025:01:03 10:57:00"}}'),
+  ('virtual-clock','other','image','2025-01-03 04:57+00','{"imageMediaMetadata":{"time":"2025:01:03 04:57:00"}}'),
+  ('utc-video','other','video','2025-01-03 09:57+00',null);
+do $$ begin
+  assert (select array_agg(drive_file_id order by drive_file_id)=array['paris-photo','utc-video']
+    from story_media_for_workout('bike','2025-01-03','2025-01-03 04:56:29','2025-01-03 09:56:29+00',3600,null)),
+    'match physical Paris capture times for a VirtualRide, not the virtual world clock';
+end $$;
+rollback to virtual_clock;
 
 set local role service_role;
 do $$ begin

@@ -211,6 +211,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     return NextResponse.json({ option: updated.option, ...state });
   }
 
+  if ((candidate.reel_instructions as { timeline?: unknown } | null)?.timeline) {
+    return NextResponse.json({ error: 'Edit the title in the timeline.' }, { status: 409 });
+  }
   if (body.action === 'apply') {
     const applied = await applyHookToClipReelCandidate(supabase, candidate, body.hook);
     if (!applied.ok) {

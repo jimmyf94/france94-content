@@ -17,12 +17,14 @@ import {
 } from '@fr94/reel-text-style';
 import { REEL_MAX_CLIPS } from '@fr94/reel-clip-limits';
 import { parseRenderProgressLog } from '@fr94/reel-render-progress';
+import { timelineFrames, type ReelTimeline } from '@fr94/reel-timeline';
 
 import { collectAttachedClipIds } from '@/lib/append-candidate-reel-clips';
 import { readJsonResponse } from '@/lib/read-json-response';
 
 import { ReelClipPickerModal } from './ReelClipPickerModal';
 import { ReelProductionWorkspace } from './ReelProductionWorkspace';
+import { ReelRenderProgress } from './ReelRenderProgress';
 import type { PostCandidate, ReelHookLabPersistedOption, ReelReasoning, ReelVariantKind, ReviewDriveFile } from './types';
 import { isLockedReviewCandidate } from './types';
 import type { CandidateMediaState } from './useCandidateMedia';
@@ -41,6 +43,9 @@ type ProductionJobDto = {
 };
 
 type ReelSpecDto = {
+  timeline?: ReelTimeline;
+  timelineRevision?: string;
+  timelineEdited?: boolean;
   version?: string;
   clips?: Array<{
     clip_id: string;
@@ -164,7 +169,7 @@ export function ProductionJobCard({
 
   const reasoning = useMemo(() => parseReasoning(candidate.reel_reasoning), [candidate.reel_reasoning]);
 
-  const isClipReel = reelSpec?.version === 'clips-v1' && (reelSpec.clips?.length ?? 0) > 0;
+  const isClipReel = !reelSpec?.timeline && reelSpec?.version === 'clips-v1' && (reelSpec.clips?.length ?? 0) > 0;
 
   const overlayFallbacks = useMemo(
     () => ({
@@ -249,7 +254,10 @@ export function ProductionJobCard({
   const triggerRender = useCallback(async () => {
     const res = await fetch(
       `/api/content-review/candidates/${encodeURIComponent(candidate.id)}/render-reel`,
-      { method: 'POST', credentials: 'include' },
+      { method: 'POST', credentials: 'include', ...(reelSpec?.timelineRevision ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timelineRevision: reelSpec.timelineRevision }),
+      } : {}) },
     );
     const json = await readJsonResponse<{
       ok?: boolean;
@@ -281,7 +289,7 @@ export function ProductionJobCard({
     }
     void refreshCandidate();
     void pollUntilRenderSettled();
-  }, [candidate.id, pollUntilRenderSettled, refreshCandidate]);
+  }, [candidate.id, pollUntilRenderSettled, refreshCandidate, reelSpec?.timelineRevision]);
 
   const loadHookLab = useCallback(async () => {
     if (!isClipReel) {
@@ -776,8 +784,48 @@ export function ProductionJobCard({
     workspaceDefaults,
   ]);
 
+  const editable = !candidate.publishing_job_id && !candidate.ready_to_publish_at &&
+    ['needs_review', 'needs_rewrite'].includes(candidate.status);
+  const editLink = editable && (reelSpec?.timeline || isClipReel || !!candidate.source_asset_ids?.length) ? (
+    <a className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-black hover:brightness-110"
+      href={'/content/review/' + encodeURIComponent(candidate.id) + '/edit'}>Edit timeline</a>
+  ) : null;
+
+  if (reelSpec?.timeline) {
+    const timeline = reelSpec.timeline;
+    const current = previewUrl && reelSpec.timelineRevision === renderedSpec?.timelineRevision;
+    const original = candidate.source_asset_ids?.length === 1 && reelSpec.version !== 'clips-v1'
+      ? '/api/content-assets/' + encodeURIComponent(candidate.source_asset_ids[0]) + '/preview' : null;
+    const video = current ? previewUrl : !reelSpec.timelineEdited ? original : null;
+    return (
+      <section className={'flex min-h-0 flex-col gap-3 overflow-y-auto p-4 ' + (layout === 'workspace' ? 'flex-1' : '')}>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          {editLink}
+          <span className="mr-auto text-[var(--muted)]">{timeline.clips.length} shots · {(timelineFrames(timeline)/30).toFixed(1)} s</span>
+          {current && downloadUrl && <a className="underline" href={downloadUrl}>Download MP4</a>}
+          {editable && <button className="rounded-lg border border-[var(--border)] px-3 py-2 disabled:opacity-50"
+            disabled={renderDisabled || isRenderActive} onClick={() => void startRenderNow()}>{renderLabel}</button>}
+        </div>
+        {isRenderActive && job && <ReelRenderProgress jobStatus={job.status} renderLog={job.render_log} jobUpdatedAt={job.updated_at} />}
+        {(error || job?.error_message || renderMessage) && <p className="text-sm" role="status">{error || job?.error_message || renderMessage}</p>}
+        {video ? (
+          <video ref={videoRef} className="mx-auto min-h-0 w-full max-w-full flex-1 rounded-lg bg-black object-contain"
+            style={layout === 'compact' ? { maxHeight: '55dvh', flex: 'none' } : undefined}
+            controls playsInline preload="metadata" key={video} src={video} poster={current ? posterUrl ?? undefined : undefined} />
+        ) : !isRenderActive && <p className="m-auto text-center text-sm text-[var(--muted)]">
+          {loading ? 'Checking latest export…' : 'Preview the cuts in Edit timeline. Render to review the finished MP4.'}
+        </p>}
+        <div className="flex justify-center gap-4 text-xs text-[var(--muted)]">
+          {video && <span>{current ? 'Latest export' : 'Original MP4'}</span>}
+          {original && video !== original && <a className="underline" target="_blank" rel="noreferrer" href={original}>View original</a>}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <div className={layout === 'workspace' ? 'flex min-h-0 flex-1 flex-col' : undefined}>
+      {editLink && <div className="flex border-b border-[var(--border)] p-2">{editLink}</div>}
       <ReelProductionWorkspace
       candidate={candidate}
       layout={layout}

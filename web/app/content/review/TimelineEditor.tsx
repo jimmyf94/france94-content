@@ -1,0 +1,384 @@
+'use client';
+
+import { useState, useCallback, useEffect, useRef } from 'react';
+import { clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, setClips,
+  splitTimeline, timelineFrames, trimTimeline,
+  type ReelTimeline, type TimelineAudio, type TimelineClip, type TimelineOverlay, type TimelineSource,
+} from '@fr94/reel-timeline';
+import { TimelineTracks } from './TimelineTracks';
+import { TimelineLibrary } from './TimelineLibrary';
+import { TimelinePreview } from './TimelinePreview';
+import css from './TimelineEditor.module.css';
+
+type Snapshot = {
+  timeline: ReelTimeline; timelineOriginal: ReelTimeline; timelineRevision: string | null;
+  locked: boolean; lockReason: string | null; timelineEdited: boolean;
+};
+type RenderJob = {
+  status:string; error_message?:string; output_video_url?:string;
+  reel_specification?: {timelineRevision?:string};
+};
+type Reel = {id:string; title:string|null};
+type Props = {candidateId:string; offline?:boolean; reels?:Reel[]; onExit?:()=>void};
+type Picker = 'replace'|'insert'|'audio';
+const uid = () => crypto.randomUUID();
+const seconds = (f:number) => (f/30).toFixed(2);
+const tc = (f:number) => [Math.floor(f/1800),Math.floor(f/30)%60,f%30].map(v=>String(v).padStart(2,'0')).join(':');
+const describe = (e:unknown) => e instanceof Error ? e.message : 'Something went wrong.';
+const api = (id:string) => '/api/content-review/candidates/'+encodeURIComponent(id);
+const jobs = (id:string) => '/api/content-review/production-jobs/by-candidate/'+encodeURIComponent(id);
+const bound = (x:number,max:number) => Math.min(Math.max(0,x),max);
+const startOf = (t: ReelTimeline,i:number) => t.clips.slice(0,i).reduce((n,c)=>n+clipFrames(c),0);
+const src = (clip:TimelineClip) => '/api/content-assets/'+clip.assetId+(clip.kind==='video'?'/poster':'/thumb');
+
+async function request<T>(path:string,method='GET',body?:unknown):Promise<T> {
+  const res = await fetch(path,{method,cache:'no-store',credentials:'same-origin',
+    ...(body ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {})});
+  const data = await res.json().catch(()=>null);
+  if (!res.ok || !data) throw new Error(data?.error || 'Request failed ('+res.status+').');
+  return data as T;
+}
+
+export function TimelineEditor(props:Props) {
+  const {candidateId:id,offline,reels}=props;
+  const [loaded,setLoaded]=useState<{id:string;snapshot: Snapshot;title:string}|null>(null);
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    let cancelled=false;
+    const title = offline ? Promise.resolve(reels?.find(r=>r.id===id)?.title) :
+      request<{candidate:Reel}>(api(id)).then(d=>d.candidate.title);
+    Promise.all([request<Snapshot>(api(id)+'/timeline'),title]).then(([snapshot,name])=>{
+      if(!cancelled) setLoaded({id,snapshot,title:name||'Untitled Reel'});
+    }).catch(e=>{if(!cancelled) setError(describe(e));});
+    return ()=>{cancelled=true;};
+  },[id,offline,reels]);
+  if(loaded?.id!==id||loaded.snapshot.locked) return <div className={css.empty}>
+    <p>{error||loaded?.snapshot.lockReason||'Opening timeline…'}</p>
+    <a href={offline?'/':'/content/review'}>Back to Reels</a></div>;
+  return <Editor key={id} {...props} snapshot={loaded.snapshot} title={loaded.title}/>;
+}
+
+function TimeField({name,value,min,max,onSet}:{name:string;value:number;min:number;max:number;onSet:(n:number)=>void}) {
+  const [text,setText]=useState(seconds(value));
+  useEffect(()=>setText(seconds(value)),[value]);
+  return <label className={css.timeField}>{name}
+    <input type="number" step="0.01" min={seconds(min)} max={seconds(max)} value={text}
+      onFocus={e=>e.target.select()} onChange={e=>setText(e.target.value)}
+      onKeyDown={e=>{ if(e.key==='Enter') e.currentTarget.blur(); }}
+      onBlur={()=>{
+        const next = text && Number.isFinite(Number(text)) ? Math.max(min, Math.min(max,Math.round(Number(text)*30))) : value;
+        setText(seconds(next));
+        if(next!==value) onSet(next);
+      }}/>
+  </label>;
+}
+
+function Range({name,value,min,max,onSet,unit=''}:{name:string;value:number;min:number;max:number;onSet:(v:number)=>void;unit?:string}) {
+  return <label className={css.range}><span>{name}<output>{value}{unit}</output></span>
+    <input type="range" min={min} max={max} value={value} onChange={e=>onSet(Number(e.target.value))}/></label>;
+}
+
+function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {snapshot:Snapshot;title:string}) {
+  const [t,setT]=useState(snapshot.timeline);
+  const [saved,setSaved]=useState(snapshot);
+  const [selected,setSelected]=useState(t.clips[0].id);
+  const [frame,setFrame]=useState(0);
+  const [playing,setPlaying]=useState(false);
+  const [muted,setMuted]=useState(false);
+  const [picker,setPicker]=useState<Picker|null>(null);
+  const [busy,setBusy]=useState('');
+  const [error,setError]=useState('');
+  const [notice,setNotice]=useState('');
+  const [job,setJob]=useState<RenderJob|null>(null);
+  const [mobilePanel,setMobilePanel]=useState(false);
+  const [history,setHistory]=useState<{past:ReelTimeline[];future:ReelTimeline[]}>({past:[],future:[]});
+  const group=useRef({key:'',at:0});
+  const n=timelineFrames(t);
+  const cursor=clipAt(t,frame);
+  const found=t.clips.findIndex(c=>c.id===selected||c.overlays.some(o=>o.id===selected));
+  const index=found<0?cursor.index:found;
+  const clip=t.clips[index];
+  const start=startOf(t,index);
+  const cue=clip.overlays.find(o=>o.id===selected);
+  const track=t.audio.find(a=>a.id===selected);
+  const dirty=JSON.stringify(t)!==JSON.stringify(saved.timeline);
+  const canSplit=cursor.local>0 && t.clips.length<40;
+  const playable=job?.status==='produced' && !dirty && !!saved.timelineRevision
+    && job.reel_specification?.timelineRevision===saved.timelineRevision;
+  const rendering=job?.status==='rendering'||job?.status==='queued';
+  const pause=useCallback(()=>setPlaying(false),[]);
+  const failed=useCallback((msg:string)=>{setPlaying(false);setError(msg);},[]);
+  const seek=(at:number)=>{
+    pause();
+    const next=bound(at,n-1);
+    setFrame(next);
+    const target=clipAt(t,next);
+    if(target.index!==index && !track) setSelected(target.item.id);
+  };
+  useEffect(()=>{
+    if(playing && !track && index!==cursor.index)setSelected(cursor.item.id);
+  },[playing,track,index,cursor.index,cursor.item.id]);
+  const select=(key:string)=>{setSelected(key);setPicker(null);};
+  const jump=(i:number)=>{seek(startOf(t,i));select(t.clips[i].id);};
+  const browse=(mode:Picker)=>{pause();setPicker(mode);setMobilePanel(true);};
+  const toggle=()=>{if(frame===n-1)setFrame(0);setPlaying(!playing);};
+  const currentJob=useCallback(async()=>{
+    const r=await fetch(jobs(id),{cache:'no-store'});
+    if (r.status===404) return null;
+    if(!r.ok) throw new Error('Could not read render progress.');
+    return (await r.json()).job as RenderJob;
+  },[id]);
+  useEffect(()=>{
+    let live=true;
+    const read=()=>void currentJob().then(j=>{
+      if(!live) return;
+      if(j?.reel_specification?.timelineRevision===saved.timelineRevision) {
+        setJob(j);
+        if(j?.status==='produced') setNotice('Export ready');
+        if(j?.status==='failed') setError(j.error_message||'Render failed. Try again.');
+      }
+    }).catch(e=>{if(live&&rendering)setError(describe(e));});
+    if(!rendering) read();
+    const timer=rendering?window.setInterval(read,3000):null;
+    return ()=>{live=false;if(timer)window.clearInterval(timer);};
+  },[currentJob,rendering,saved.timelineRevision]);
+  useEffect(()=>{
+    if(!dirty) return;
+    const protect=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue='';};
+    window.addEventListener('beforeunload',protect);
+    return ()=>window.removeEventListener('beforeunload',protect);
+  },[dirty]);
+
+  function apply(next:ReelTimeline,key=selected,at=frame,batch='') {
+    if(busy||next===t)return;
+    try{parseTimeline(next);}catch(e){setError(describe(e));return;}
+    if(JSON.stringify(next)===JSON.stringify(t)) return;
+    const same=batch && group.current.key===batch && Date.now()-group.current.at<600;
+    group.current={key:batch,at:Date.now()};
+    setHistory(h=>({past:same?h.past:[...h.past.slice(-59),t],future:[]}));
+    pause();setError('');setNotice('');setT(next);setSelected(key);setFrame(bound(at,timelineFrames(next)-1));
+  }
+  function undo(redo=false) {
+    const next=(redo?history.future:history.past).at(-1);
+    if(!next||busy)return;
+    setHistory(redo?{past:[...history.past,t],future:history.future.slice(0,-1)}
+      :{past:history.past.slice(0,-1),future:[...history.future,t]});
+    group.current.key='';pause();setT(next);setError('');setNotice('');setPicker(null);
+    const at=Math.min(frame,timelineFrames(next)-1);setFrame(at);setSelected(clipAt(next,at).item.id);
+  }
+  function move(key:string,to:number) {
+    const list=[...t.clips],from=list.findIndex(v=>v.id===key);
+    if(from<0||to<0||to>=list.length||from===to)return;
+    list.splice(to,0,...list.splice(from,1));
+    const next=setClips(t,list);apply(next,key,startOf(next,to));
+  }
+  function trim(key:string,edge:'in'|'out',delta:number) {
+    const next=trimTimeline(t,key,edge,delta),i=next.clips.findIndex(c=>c.id===key);
+    apply(next,key,startOf(next,i)+(edge==='out'?clipFrames(next.clips[i])-1:0));
+  }
+  function patchClip(patch:Partial<TimelineClip>,key=selected,batch=''){
+    apply({...t,clips:t.clips.map(c=>c.id===clip.id?{...c,...patch}:c)},key,frame,batch);
+  }
+  function patchCue(patch:Partial<TimelineOverlay>,batch=''){
+    patchClip({overlays:clip.overlays.map(o=>o.id===selected?{...o,...patch}:o)},selected,batch);
+  }
+  function patchSound(patch:Partial<TimelineAudio>,batch=''){
+    apply({...t,audio:t.audio.map(a=>a.id===selected?{...a,...patch}:a)},selected,frame,batch);
+  }
+  function remove(){
+    if(cue) patchClip({overlays:clip.overlays.filter(o=>o.id!==selected)},clip.id);
+    else if(track) apply({...t,audio:t.audio.filter(a=>a.id!==selected)},cursor.item.id);
+    else if(t.clips.length>1){
+      const next=setClips(t,t.clips.filter(c=>c.id!==clip.id)),i=Math.min(index,next.clips.length-1);
+      apply(next,next.clips[i].id,startOf(next,i));
+    }
+  }
+  function split(){
+    if(!canSplit)return;
+    const next=splitTimeline(t,frame);
+    apply(next,clipAt(next,frame).item.id);
+  }
+  function addText(){
+    const text:TimelineOverlay={id:uid(),kind:'text',text:'New title',start:cursor.local,
+      end:clipFrames(cursor.item),color:'#ffffff',size:80,y:1120};
+    apply({...t,clips:t.clips.map(c=>c===cursor.item?{...c,overlays:[...c.overlays,text]}:c)},text.id);
+    setPicker(null);setMobilePanel(true);
+  }
+  function pick(source:TimelineSource) {
+    if(source.kind==='audio'){
+      const a:TimelineAudio={id:uid(),assetId:source.assetId,name:source.name,start:frame,end:Math.min(n,frame+source.sourceFrames),
+        inFrame:0,volume:0.65,sourceFrames:source.sourceFrames};
+      apply({...t,audio:[...t.audio,a]},a.id);
+    }else if(picker==='replace'){
+      const shorter=source.sourceFrames<clipFrames(clip);
+      if(shorter&&!confirm('This clip is shorter. Shorten this shot to '+seconds(source.sourceFrames)+'s?'))return;
+      apply(replaceShot(t,clip.id,source),clip.id,start);
+    }else{
+      const length=Math.min(source.sourceFrames,source.kind==='image'?90:150,MAX_TIMELINE_FRAMES-n);
+      if(length<1){setError('Trim the Reel before adding another shot.');return;}
+      const added:TimelineClip={id:uid(),assetId:source.assetId,name:source.name,kind:source.kind,
+        inFrame:0,outFrame:length,sourceFrames:source.sourceFrames,volume:t.audio.length?0:1,overlays:[]};
+      const next=[...t.clips];next.splice(index+1,0,added);
+      apply(setClips(t,next),added.id,start+clipFrames(clip));
+    }
+    setPicker(null);setMobilePanel(false);
+  }
+  async function save(render=false) {
+    pause();setBusy(render?'Rendering':'Saving');setError('');setNotice('');
+    try {
+      let state=saved;
+      if(dirty||!saved.timelineRevision){
+        state=await request<Snapshot>(api(id)+'/timeline','PATCH',{timeline:t,timelineRevision:saved.timelineRevision});
+        setSaved(state);setT(state.timeline);setJob(null);setNotice('Changes saved');
+      }
+      if(render){
+        const result=await request<{message?:string;job?:RenderJob;dispatched?:boolean}>(api(id)+'/render-reel','POST',
+          {timelineRevision:state.timelineRevision});
+        setJob(result.job||{status:'queued'});
+        if(result.dispatched===false) setError(result.message||'Could not start worker. Retry render.');
+        else setNotice(result.message||'Render queued');
+      }
+    }catch(e){setError(describe(e));}finally{setBusy('');}
+  }
+
+  useEffect(()=>{
+    function key(e:KeyboardEvent) {
+      if(e.defaultPrevented||busy||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||
+        e.target instanceof HTMLSelectElement||e.target instanceof HTMLElement&&e.target.isContentEditable)return;
+      if(e.key==='Escape'){setPicker(null);setMobilePanel(false);return;}
+      if(picker)return;
+      const k=e.key.toLowerCase(), mod=e.ctrlKey||e.metaKey;
+      if(mod&&k==='s')void save();
+      else if(mod&&k==='z') undo(e.shiftKey);
+      else if((mod&&k==='k')||(!mod&&k==='s'))split();
+      else if(!mod&&k===' '&&!(e.target instanceof HTMLButtonElement)) toggle();
+      else if(!mod&&(k==='backspace'||k==='delete'))remove();
+      else if(!mod&&(k==='arrowright'||k==='arrowleft'))seek(frame+(k==='arrowright'?1:-1)*(e.shiftKey?30:1));
+      else return;
+      e.preventDefault();
+    }
+    document.addEventListener('keydown',key);return ()=>document.removeEventListener('keydown',key);
+  });
+  const volume=track?.volume??clip.volume;
+  const back=offline?'/':'/content/review?post_type=reel&q='+encodeURIComponent(title.split(',')[0]);
+  return <div className={css.editor}>
+    <header className={css.header}>
+      <a href={back} aria-label="Back to review" onClick={e=>{if(offline&&onExit){e.preventDefault();onExit();}}}>‹</a>
+      {offline&&reels?<select aria-label="Select Reel" value={id} onChange={e=>{location.search='?reel='+encodeURIComponent(e.target.value);}}>
+        {reels.map(r=><option key={r.id} value={r.id}>{r.title}</option>)}</select>:<strong>{title}</strong>}
+      <span className={css.status}>{dirty?'Unsaved changes':notice||'Saved'}</span>
+      <button disabled={!!busy||!dirty} onClick={()=>void save()}>{busy==='Saving'?'Saving…':'Save'}</button>
+      {playable&&<a className={css.download} href={jobs(id)+'/download'} download>Download</a>}
+      <button className={css.primary} disabled={!!busy||(rendering&&!dirty&&!error)}
+        onClick={()=>void save(true)}>{rendering&&!dirty&&!error?'Rendering…':busy==='Rendering'?'Starting…':dirty?'Save & render':'Render'}</button>
+    </header>
+    {error&&<div className={css.error} role="alert">{error}<button onClick={()=>setError('')}>Dismiss</button></div>}
+    <div className={css.work}>
+      <aside className={css.shots}>
+        <h3>Sequence <span>{t.clips.length}</span></h3>
+        {t.clips.map((s,i)=><button key={s.id} aria-current={i===index} onClick={()=>jump(i)}>
+          <img alt="" src={src(s)} loading="lazy" />
+          <span><b>{s.name}</b><small>{seconds(clipFrames(s))}s · {s.overlays.length} layers</small></span>
+        </button>)}
+        <button className={css.add} onClick={()=>browse('insert')}>＋ Insert after shot {index+1}</button>
+      </aside>
+      <main className={css.stage}>
+        <div className={css.picture}>
+          <TimelinePreview timeline={t} frame={frame} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}/>
+        </div>
+        <div className={css.transport}>
+          <button title="Previous frame" aria-label="Previous frame" onClick={()=>seek(frame-1)}>‹</button>
+          <button className={css.play} aria-label={playing?'Pause':'Play'} onClick={toggle}>{playing?'Ⅱ':'▶'}</button>
+          <button title="Next frame" aria-label="Next frame" onClick={()=>seek(frame+1)}>›</button>
+          <output>{tc(frame)} <span>/ {tc(n)}</span></output>
+          <button aria-pressed={muted} onClick={()=>setMuted(!muted)}>{muted?'Unmute':'Mute'}</button>
+        </div>
+      </main>
+      <aside className={css.inspector} data-open={mobilePanel||!!picker}>
+        <button className={css.collapse} onClick={()=>{setMobilePanel(false);setPicker(null);}}>Done</button>
+        {picker?<TimelineLibrary candidateId={id} mode={picker} offline={offline} onClose={()=>setPicker(null)} onPick={pick}/>:
+        <div className={css.settings}>
+          <h3>{track?'Audio track':cue?cue.kind==='graphic'?'Graphic layer':'Text layer':'Shot '+(index+1)}<span>{seconds(track?track.end-track.start:cue?cue.end-cue.start:clipFrames(clip))}s</span></h3>
+          <h2>{track?.name||cue?.text||clip.name}</h2>
+          {cue?<TitleInspector key={cue.id} cue={cue} length={clipFrames(clip)} patch={patchCue} />:
+           track?<AudioInspector track={track} length={n} patch={patchSound} />:
+            <>
+              <button className={css.replace} onClick={()=>browse('replace')}>Replace footage</button>
+              <div className={css.fields}>
+                <TimeField name="In · s" value={clip.inFrame} min={0} max={clip.outFrame-1} onSet={v=>trim(clip.id,'in',v-clip.inFrame)}/>
+                <TimeField name="Out · s" value={clip.outFrame} min={clip.inFrame+1} max={clip.sourceFrames} onSet={v=>trim(clip.id,'out',v-clip.outFrame)}/>
+              </div>
+              {clip.kind==='video'&&<Range name="Shot volume" unit="%" min={0} max={100} value={Math.round(volume*100)}
+                onSet={v=>patchClip({volume:v/100},clip.id,'level-'+clip.id)}/>}
+              <h3>Layers <span>{clip.overlays.length}</span></h3>
+              {clip.overlays.map(o=><button key={o.id} className={css.layer} onClick={()=>{select(o.id);seek(start+o.start);}}>
+                <b>{o.kind==='text'?'T':'◩'}</b>{o.text||'Graphic'}</button>)}
+              <button onClick={addText}>＋ Text at playhead</button>
+            </>}
+          {(track||cue)&&<button onClick={()=>select(clip.id)}>Back to shot</button>}
+          <button className={css.remove} onClick={remove} disabled={!cue&&!track&&t.clips.length===1}>
+            Remove {cue?'layer':track?'track':'shot'}</button>
+        </div>}
+      </aside>
+    </div>
+    <div className={css.tools}>
+      <button aria-label="Undo" title="Undo (⌘Z)" disabled={!history.past.length} onClick={()=>undo()}>↶</button>
+      <button aria-label="Redo" title="Redo (⇧⌘Z)" disabled={!history.future.length} onClick={()=>undo(true)}>↷</button>
+      <button onClick={split} title="Split at playhead (S)" disabled={!canSplit}>Split</button>
+      <button disabled={t.clips.length>=40||n>=MAX_TIMELINE_FRAMES} onClick={()=>browse('insert')}>＋ Shot</button>
+      <button onClick={addText}>＋ Text</button>
+      <button onClick={()=>browse('audio')}>＋ Audio</button>
+      <button className={css.mobile} onClick={()=>{setMobilePanel(true);setPicker(null);}}>Inspect</button>
+      <button className={css.reset} onClick={()=>{const initial=saved.timelineOriginal;apply(initial,initial.clips[0].id,0);setPicker(null);}}
+        disabled={JSON.stringify(t)===JSON.stringify(saved.timelineOriginal)}>Restore original</button>
+    </div>
+    <TimelineTracks timeline={t} frame={frame} selectedId={selected}
+      onSeek={at=>{seek(at);setSelected(clipAt(t,at).item.id);}}
+      onSelect={key=>{select(key); if(!t.clips.some(c=>c.id===key))setMobilePanel(true);}} onTrim={trim} onMove={move}
+      posterUrl={id=>src(t.clips.find(c=>c.assetId===id)!)}/>
+  </div>;
+}
+
+function TitleInspector({cue,length,patch}:{cue:TimelineOverlay;length:number;patch:(p:Partial<TimelineOverlay>,batch?:string)=>void}){
+  const [text,setText]=useState(cue.text);
+  useEffect(()=>{setText(cue.text);},[cue.text]);
+  return <>
+    {cue.kind==='graphic'?<>
+      <p>Converting keeps the wording and timing. It replaces the artwork, including any logo and shading on this layer, with plain text. Undo restores it.</p>
+      <button onClick={()=>patch({kind:'text',assetId:undefined,enterFrames:undefined})}>Convert to text</button>
+    </>:<>
+      <textarea aria-label="Title" rows={3} value={text} maxLength={400} onFocus={e=>e.target.select()}
+        onChange={e=>{setText(e.target.value);if(e.target.value.trim())patch({text:e.target.value},cue.id+'text');}}
+        onBlur={()=>setText(cue.text)}/>
+      <div className={css.fields}><label className={css.timeField}>Colour<input type="color" value={cue.color}
+        onChange={e=>patch({color:e.target.value},cue.id+'color')}/></label>
+        <label className={css.timeField}>Placement<select value={cue.y} onChange={e=>patch({y:Number(e.target.value)})}>
+          {![400,960,1420].includes(cue.y)&&<option value={cue.y}>Custom</option>}
+          <option value="400">Top</option><option value="960">Centre</option><option value="1420">Bottom</option>
+        </select></label></div>
+      <Range name="Size" min={24} max={180} value={cue.size} onSet={size=>patch({size},cue.id+'size')}/>
+      <Range name="Vertical position" min={80} max={1840} value={cue.y} onSet={y=>patch({y},cue.id+'pos')}/>
+    </>}
+    <div className={css.fields}>
+      <TimeField name="Start in shot · s" value={cue.start} min={0} max={cue.end-1} onSet={start=>patch({start})}/>
+      <TimeField name="End in shot · s" value={cue.end} min={cue.start+1} max={length} onSet={end=>patch({end})}/>
+    </div>
+  </>;
+}
+
+function AudioInspector({track:a,length,patch}:{track:TimelineAudio;length:number;patch:(p:Partial<TimelineAudio>,batch?:string)=>void}){
+  const span=a.end-a.start;
+  return <>
+    <Range name="Volume" value={Math.round(a.volume*100)} min={0} max={100} unit="%" onSet={v=>patch({volume:v/100},a.id+'volume')}/>
+    <div className={css.fields}>
+      <TimeField name="Start in Reel · s" value={a.start} min={0} max={length-1}
+        onSet={start=>patch({start,end:Math.min(length,start+span)})}/>
+      <TimeField name="End in Reel · s" value={a.end} min={a.start+1} max={Math.min(length,a.start+a.sourceFrames-a.inFrame)}
+        onSet={end=>patch({end})}/>
+      <TimeField name="Source in · s" value={a.inFrame} min={0} max={a.sourceFrames-1}
+        onSet={inFrame=>patch({inFrame,end:a.start+Math.min(span,a.sourceFrames-inFrame)})}/>
+    </div>
+    <button onClick={()=>patch({volume:a.volume?0:1})}>{a.volume?'Mute track':'Unmute track'}</button>
+    <p>Audio stays on the Reel clock when you reorder shots.</p>
+  </>;
+}

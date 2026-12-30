@@ -15,6 +15,7 @@ const nextConfig: NextConfig = {
   // Allow file tracing to reach repo-root `scripts/prompts/` (outside `web/`).
   outputFileTracingRoot: repoRoot,
   outputFileTracingIncludes: {
+    '/api/content-review/candidates/*/timeline/assets': ffmpeg,
     '/api/content-review/weekly-reels/*/soundtrack': ffmpeg,
     '/api/content-review/weekly-reels/*/beat-edit': ffmpeg,
     '/api/content-review/stories/*/publish': ffmpeg,

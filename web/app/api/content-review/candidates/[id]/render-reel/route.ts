@@ -5,6 +5,8 @@ import { normalizeReelSpecOverlay } from '@fr94/reel-text-style';
 import { dispatchGithubWorkflow } from '@/lib/github-dispatch';
 import { assertReviewAuthorized } from '@/lib/review-auth';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
+import { checkTimelineSources } from '@/lib/timeline-assets';
+import { asTimeline, timelineFailure } from '@/lib/timeline-server';
 
 export const runtime = 'nodejs';
 
@@ -20,7 +22,7 @@ function isRenderableReel(candidate: {
       ? (candidate.reel_instructions as Record<string, unknown>)
       : null;
 
-  if (ri?.version === 'clips-v1' && Array.isArray(ri.clips) && ri.clips.length > 0) {
+  if (ri?.timeline || (ri?.version === 'clips-v1' && Array.isArray(ri.clips) && ri.clips.length > 0)) {
     return true;
   }
 
@@ -42,7 +44,7 @@ export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: strin
   const supabase = getSupabaseServiceRole();
   const { data: candidate, error: cErr } = await supabase
     .from('post_candidates')
-    .select('id, post_type, hook, reel_instructions, source_asset_ids, source_drive_file_ids')
+    .select('id, post_type, hook, reel_instructions, source_asset_ids, source_drive_file_ids, status, publishing_job_id, ready_to_publish_at')
     .eq('id', id)
     .maybeSingle();
 
@@ -70,7 +72,21 @@ export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: strin
     candidate.reel_instructions != null && typeof candidate.reel_instructions === 'object'
       ? (candidate.reel_instructions as Record<string, unknown>)
       : {};
-  const ri = normalizeReelSpecOverlay(riRaw, (candidate.hook as string | null) ?? null);
+  if (riRaw.timeline || riRaw.timelineEdited) {
+    if (candidate.publishing_job_id || candidate.ready_to_publish_at ||
+        !['needs_review', 'needs_rewrite', 'approved', 'produced'].includes(candidate.status)) {
+      return NextResponse.json({ error: 'This Reel is locked for publishing.' }, { status: 409 });
+    }
+    const body = await _req.json().catch(() => null);
+    if (!riRaw.timelineRevision || (body?.timelineRevision !== undefined &&
+        body.timelineRevision !== riRaw.timelineRevision)) {
+      return NextResponse.json({ error: 'The edit changed. Reload the latest timeline.' }, { status: 409 });
+    }
+    try {
+      await checkTimelineSources(supabase, asTimeline(riRaw.timeline));
+    } catch (e) { return timelineFailure(e); }
+  }
+  const ri = riRaw.timeline ? riRaw : normalizeReelSpecOverlay(riRaw, candidate.hook ?? null);
   const sa = Array.isArray(candidate.source_asset_ids)
     ? (candidate.source_asset_ids as string[])
     : [];
@@ -89,6 +105,7 @@ export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: strin
       instructions: ri,
       reel_specification: ri,
       output_video_url: null,
+      output_drive_file_id: null,
       thumbnail_url: null,
       render_log: null,
       render_strategy: null,
@@ -110,9 +127,21 @@ export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: strin
     console.warn('[render-reel] clear candidate thumbnail', thumbClearErr.message);
   }
 
-  const dispatch = await dispatchGithubWorkflow('render-reels.yml');
+  const dispatch = await dispatchGithubWorkflow('render-reels.yml')
+    .catch(() => ({ ok: false as const, error: 'Could not reach the render worker.' }));
+  const retryMessage = 'The worker could not start. Retry rendering in Studio.';
   if (!dispatch.ok) {
     console.warn('[render-reel] dispatch failed', dispatch.error);
+    if (riRaw.timeline) {
+      // The workflow is dispatch-only. Reopening the timeline must not leave
+      // the render button disabled forever if this request couldn't start it.
+      const { error } = await supabase.from('production_jobs')
+        .update({ status: 'failed', error_message: retryMessage, updated_at: new Date().toISOString() })
+        .eq('post_candidate_id', id).eq('production_type', 'reel')
+        .eq('status', 'queued').eq('updated_at', now)
+        .eq('reel_specification->>timelineRevision', riRaw.timelineRevision);
+      if (error) console.warn('[render-reel] update dispatch status', error.message);
+    }
   }
 
   const { data: job, error: jobErr } = await supabase
@@ -129,9 +158,7 @@ export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: strin
 
   return NextResponse.json({
     ok: true,
-    message: dispatch.ok
-      ? 'Render started'
-      : 'Render queued; scheduled worker will pick it up within ~10 minutes',
+    message: dispatch.ok ? 'Render started' : retryMessage,
     dispatched: dispatch.ok,
     candidate_id: id,
     job,

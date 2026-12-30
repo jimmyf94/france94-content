@@ -6,6 +6,7 @@ import { readJsonResponse } from '@/lib/read-json-response';
 import { buildCarouselPublishOrderRows } from '@/lib/carousel-publish-order-display';
 
 import type { PostCandidate, ReviewDriveFile } from '../types';
+import { clipFrames, type ReelTimeline } from '@fr94/reel-timeline';
 
 type StructureRow = { time: string; instruction: string };
 
@@ -448,6 +449,21 @@ export function StructureTab({
       candidate.reel_instructions != null && typeof candidate.reel_instructions === 'object'
         ? (candidate.reel_instructions as Record<string, unknown>)
         : null;
+    if (raw?.timeline) {
+      const { clips, audio } = raw.timeline as ReelTimeline;
+      return <SectionWrap title="Reel timeline">
+        <ol className="mb-3 space-y-2">
+          {clips.map((c, i) => <li className="flex justify-between gap-2" key={c.id}>
+            <span className="truncate">{i+1}. {c.name}</span>
+            <span className="tabular-nums text-[var(--muted)]">{(clipFrames(c)/30).toFixed(2)}s</span>
+          </li>)}
+        </ol>
+        {audio.map(a => <p key={a.id} className="truncate text-[var(--muted)]">Audio · {a.name}</p>)}
+        {!candidate.publishing_job_id && !candidate.ready_to_publish_at &&
+          ['needs_review', 'needs_rewrite'].includes(candidate.status) &&
+          <a className="mt-4 inline-block text-[var(--accent)]" href={'/content/review/' + encodeURIComponent(candidate.id) + '/edit'}>Edit timeline →</a>}
+      </SectionWrap>;
+    }
     if (raw?.version === 'clips-v1') {
       return <ClipsV1ReelSummary candidate={candidate} />;
     }

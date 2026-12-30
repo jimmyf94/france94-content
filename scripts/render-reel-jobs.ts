@@ -2,6 +2,7 @@
  * Process queued reel `production_jobs` with FFmpeg; upload MP4 to public Supabase bucket.
  * Run: npm run render:reels
  */
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,10 @@ import { getDriveClient } from './ingest-drive-content.js';
 import { fetchDriveFileMedia, maxPublishingFileBytes } from './lib/drive-media-download.js';
 import { formatGoogleDriveApiError } from './lib/google-drive-auth.js';
 import { renderReel, resolveFfmpegBin } from './lib/production/render-reel.js';
+import { renderTimeline } from './lib/production/render-timeline.js';
+import { parseTimeline, timelineAssetIds } from './lib/reel-timeline.js';
+import { matchesTimelineRevision, TIMELINE_RENDER_STRATEGY } from './lib/publishing/reel-publish.js';
+import { heicBufferToJpeg, inferHeicFormat } from './lib/heic-normalize.js';
 import { loadReelRenderDefaults } from './lib/reel-render-defaults.js';
 import {
   normalizeReelSpecOverlay,
@@ -51,6 +56,10 @@ type ProductionJobRow = {
   reel_specification: unknown;
 };
 
+const jobColumns = 'id,post_candidate_id,production_type,status,source_asset_ids,instructions,reel_specification';
+type Claim = { id: string; token: string };
+class SupersededRender extends Error {}
+
 /** clips-v1 specs carry their own asset ordering (unique asset ids by first appearance). */
 function assetIdsFromSpec(spec: unknown): string[] | null {
   if (spec == null || typeof spec !== 'object' || Array.isArray(spec)) return null;
@@ -74,13 +83,20 @@ type AssetRow = {
 
 async function setJob(
   supabase: SupabaseClient,
-  jobId: string,
+  claim: Claim,
   patch: Record<string, unknown>,
 ): Promise<void> {
-  const payload = { ...patch, updated_at: new Date().toISOString() };
-  // production_jobs added in migration; not in generated Database typings
-  const { error } = await supabase.from('production_jobs').update(payload).eq('id', jobId);
+  const payload = {
+    ...patch, updated_at: new Date().toISOString(),
+    ...(patch.render_log ? { render_log: { ...patch.render_log, claim: claim.token } } : {}),
+  };
+  // Enqueuing another edit reuses the same row. Only the worker that claimed
+  // this particular render may attach results, progress or error messages.
+  const { data, error } = await supabase.from('production_jobs').update(payload)
+    .eq('id', claim.id).eq('status', 'rendering').eq('render_log->>claim', claim.token)
+    .select('id').maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new SupersededRender('Render replaced by another edit.');
 }
 
 function parseCandidateIdArg(): string | undefined {
@@ -98,16 +114,17 @@ function parseCandidateIdArg(): string | undefined {
 }
 
 /** Atomically claim a queued job so parallel workers do not double-render. */
-async function tryClaimJob(supabase: SupabaseClient, jobId: string): Promise<boolean> {
+async function tryClaimJob(supabase: SupabaseClient, claim: Claim): Promise<ProductionJobRow | null> {
   const { data, error } = await supabase
     .from('production_jobs')
-    .update({ status: 'rendering', error_message: null, updated_at: new Date().toISOString() })
-    .eq('id', jobId)
+    .update({ status: 'rendering', error_message: null, updated_at: new Date().toISOString(),
+      render_log: { claim: claim.token } })
+    .eq('id', claim.id)
     .eq('status', 'queued')
-    .select('id')
+    .select(jobColumns)
     .maybeSingle();
   if (error) throw new Error(error.message);
-  return data != null;
+  return data as ProductionJobRow | null;
 }
 
 const PROGRESS_WRITE_MIN_MS = 1000;
@@ -119,7 +136,7 @@ class JobProgressTracker {
 
   constructor(
     private supabase: SupabaseClient,
-    private jobId: string,
+    private claim: Claim,
     startedAt: string,
   ) {
     this.current = createRenderProgressPatch({
@@ -140,7 +157,7 @@ class JobProgressTracker {
     const now = Date.now();
     const stageChanged = this.current.stage !== this.lastStage;
     if (!force && now - this.lastWriteMs < PROGRESS_WRITE_MIN_MS && !stageChanged) return;
-    await setJob(this.supabase, this.jobId, { render_log: this.current });
+    await setJob(this.supabase, this.claim, { render_log: this.current });
     this.lastWriteMs = now;
     this.lastStage = this.current.stage;
   }
@@ -152,17 +169,9 @@ class JobProgressTracker {
 
 async function loadRenderSpec(
   supabase: SupabaseClient,
-  jobId: string,
   candidateId: string,
-  fallbackSpec: unknown,
+  jobSpec: unknown,
 ): Promise<unknown> {
-  const { data: freshJob, error: jobErr } = await supabase
-    .from('production_jobs')
-    .select('instructions,reel_specification')
-    .eq('id', jobId)
-    .maybeSingle();
-  if (jobErr) throw new Error(jobErr.message);
-
   const { data: candidateRow, error: candErr } = await supabase
     .from('post_candidates')
     .select('reel_instructions,hook')
@@ -170,9 +179,12 @@ async function loadRenderSpec(
     .maybeSingle();
   if (candErr) throw new Error(candErr.message);
 
-  const jobSpec = freshJob?.reel_specification ?? freshJob?.instructions ?? fallbackSpec;
+  if (!candidateRow || !matchesTimelineRevision(candidateRow.reel_instructions, jobSpec)) {
+    throw new Error('Timeline changed. Render the current edit.');
+  }
+  if ((jobSpec as { timeline?: unknown } | null)?.timeline) return jobSpec;
   const resolved = resolveClipsV1ProductionSpec(candidateRow?.reel_instructions, jobSpec);
-  if (!resolved) return jobSpec ?? fallbackSpec;
+  if (!resolved) return jobSpec;
 
   return normalizeReelSpecOverlay(resolved, (candidateRow?.hook as string | null) ?? null);
 }
@@ -181,23 +193,26 @@ async function processOneJob(
   supabase: SupabaseClient,
   drive: Awaited<ReturnType<typeof getDriveClient>>,
   job: ProductionJobRow,
+  claim: Claim,
   defaultTextStyle: ReelRenderTextStyle,
 ): Promise<void> {
   const jobId = job.id;
   const candidateId = job.post_candidate_id;
   const startedAt = new Date().toISOString();
-  const progress = new JobProgressTracker(supabase, jobId, startedAt);
+  const progress = new JobProgressTracker(supabase, claim, startedAt);
   await progress.flush(true);
 
-  const spec = await loadRenderSpec(supabase, jobId, candidateId, job.reel_specification ?? job.instructions);
-  const specAssetIds = assetIdsFromSpec(spec);
+  const spec = await loadRenderSpec(supabase, candidateId, job.reel_specification ?? job.instructions);
+  const rawTimeline = (spec as { timeline?: unknown } | null)?.timeline;
+  const timeline = rawTimeline ? parseTimeline(rawTimeline) : null;
+  const specAssetIds = timeline ? timelineAssetIds(timeline) : assetIdsFromSpec(spec);
   const rawIds =
     specAssetIds ??
     (Array.isArray(job.source_asset_ids) ? job.source_asset_ids.filter(Boolean) : []);
   const uniqueIds = [...new Set(rawIds)];
 
   if (uniqueIds.length === 0) {
-    await setJob(supabase, jobId, {
+    await setJob(supabase, claim, {
       status: 'needs_manual_production',
       error_message: 'No source_asset_ids on production job; need 1–3 video assets.',
       render_log: { reason: 'asset_count' },
@@ -205,8 +220,8 @@ async function processOneJob(
     return;
   }
 
-  if (uniqueIds.length > 3) {
-    await setJob(supabase, jobId, {
+  if (!timeline && uniqueIds.length > 3) {
+    await setJob(supabase, claim, {
       status: 'needs_manual_production',
       error_message: `Reel v1 supports 1–3 source videos; this job has ${uniqueIds.length}.`,
       render_log: { reason: 'too_many_assets', count: uniqueIds.length },
@@ -214,23 +229,22 @@ async function processOneJob(
     return;
   }
 
-  const { data: assets, error: aErr } = await supabase
-    .from('content_assets')
-    .select('id, drive_file_id, media_type, mime_type')
-    .in('id', uniqueIds);
-
-  if (aErr) throw new Error(aErr.message);
-
   const byId = new Map<string, AssetRow>();
-  for (const a of assets ?? []) {
-    byId.set((a as AssetRow).id, a as AssetRow);
+  // Large edits can have many independent graphics. Bound the PostgREST URL.
+  for (let start = 0; start < uniqueIds.length; start += 60) {
+    const { data, error } = await supabase
+      .from('content_assets')
+      .select('id, drive_file_id, media_type, mime_type')
+      .in('id', uniqueIds.slice(start, start + 60));
+    if (error) throw new Error(error.message);
+    for (const asset of data ?? []) byId.set(asset.id, asset);
   }
 
   const ordered: AssetRow[] = [];
   for (const id of uniqueIds) {
     const row = byId.get(id);
     if (!row) {
-      await setJob(supabase, jobId, {
+      await setJob(supabase, claim, {
         status: 'needs_manual_production',
         error_message: `Unknown content_asset id: ${id}`,
         render_log: { reason: 'unknown_asset' },
@@ -238,8 +252,8 @@ async function processOneJob(
       return;
     }
     const mt = (row.media_type ?? '').trim().toLowerCase();
-    if (mt !== 'video') {
-      await setJob(supabase, jobId, {
+    if (!timeline && mt !== 'video') {
+      await setJob(supabase, claim, {
         status: 'needs_manual_production',
         error_message: `Asset ${id} is not video (media_type=${row.media_type ?? 'n/a'}).`,
         render_log: { reason: 'non_video' },
@@ -247,7 +261,7 @@ async function processOneJob(
       return;
     }
     if (!row.drive_file_id?.trim()) {
-      await setJob(supabase, jobId, {
+      await setJob(supabase, claim, {
         status: 'needs_manual_production',
         error_message: `Asset ${id} has no drive_file_id.`,
         render_log: { reason: 'missing_drive' },
@@ -259,7 +273,7 @@ async function processOneJob(
 
   const maxBytes = maxPublishingFileBytes();
   const buffers: Buffer[] = [];
-  for (let i = 0; i < ordered.length; i++) {
+  for (let i = 0; !timeline && i < ordered.length; i++) {
     const row = ordered[i]!;
     await progress.update(progressForDownload(i + 1, ordered.length));
     try {
@@ -267,7 +281,7 @@ async function processOneJob(
       buffers.push(buf);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      await setJob(supabase, jobId, {
+      await setJob(supabase, claim, {
         status: 'needs_manual_production',
         error_message: `Drive download failed for asset ${row.id}: ${formatGoogleDriveApiError(e)}`,
         render_log: { reason: 'drive_download', detail: msg },
@@ -278,18 +292,27 @@ async function processOneJob(
 
   let rendered: Awaited<ReturnType<typeof renderReel>>;
   try {
-    rendered = await renderReel({
+    rendered = timeline ? await renderTimeline({
+      timeline,
+      loadAsset: async id => {
+        const row = byId.get(id)!;
+        const bytes = await fetchDriveFileMedia(drive, row.drive_file_id!, maxBytes);
+        const heic = inferHeicFormat(row.mime_type, null);
+        return heic ? heicBufferToJpeg(bytes, heic) : bytes;
+      },
+      onProgress: patch => progress.update(patch),
+    }) : await renderReel({
       sourceVideos: buffers,
       instructions: spec,
       sourceAssetIds: ordered.map((r) => r.id),
       defaultTextStyle,
       onProgress: (patch) => {
-        void progress.update(patch);
+        void progress.update(patch).catch(e => console.warn('[render:reels] progress skipped', e));
       },
     });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await setJob(supabase, jobId, {
+    await setJob(supabase, claim, {
       status: 'failed',
       error_message: msg,
       render_log: { stage: 'ffmpeg', error: msg },
@@ -299,7 +322,10 @@ async function processOneJob(
 
   const bucket = requireEnv('PUBLIC_MEDIA_BUCKET_NAME');
   const publicBase = requireEnv('PUBLIC_MEDIA_BASE_URL');
-  const objectPath = `instagram/production/${candidateId}/${jobId}.mp4`;
+  // Never overwrite an earlier edit's public bytes or reuse stale CDN data.
+  if (timeline) await loadRenderSpec(supabase, candidateId, spec);
+  const prefix = `instagram/production/${candidateId}/${jobId}-${claim.token}`;
+  const objectPath = prefix + '.mp4';
 
   let publicUrl: string;
   try {
@@ -315,7 +341,7 @@ async function processOneJob(
     publicUrl = up.publicUrl;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await setJob(supabase, jobId, {
+    await setJob(supabase, claim, {
       status: 'failed',
       error_message: `Upload failed: ${msg}`,
       render_log: { ...rendered.log, stage: 'upload' },
@@ -331,7 +357,7 @@ async function processOneJob(
         supabase,
         bucket,
         publicBaseUrl: publicBase,
-        objectPath: `instagram/production/${candidateId}/${jobId}.jpg`,
+        objectPath: prefix + '.jpg',
         body: rendered.thumbnailJpeg,
         contentType: 'image/jpeg',
       });
@@ -341,11 +367,12 @@ async function processOneJob(
     }
   }
 
-  await setJob(supabase, jobId, {
+  if (timeline) await loadRenderSpec(supabase, candidateId, spec);
+  await setJob(supabase, claim, {
     status: 'produced',
     output_video_url: publicUrl,
     thumbnail_url: thumbnailUrl,
-    render_strategy: 'ffmpeg-deterministic-v2',
+    render_strategy: timeline ? TIMELINE_RENDER_STRATEGY : 'ffmpeg-deterministic-v2',
     render_log: mergeRenderLogWithProgress(
       createRenderProgressPatch(progressForStage('done'), progress.snapshot()),
       rendered.log,
@@ -357,10 +384,13 @@ async function processOneJob(
   // Attach the rendered preview to the candidate so the review UI surfaces it.
   if (thumbnailUrl) {
     try {
-      const { error } = await supabase
+      let attach = supabase
         .from('post_candidates')
         .update({ cover_thumbnail_url: thumbnailUrl, updated_at: new Date().toISOString() })
         .eq('id', candidateId);
+      if (timeline) attach = attach.eq('reel_instructions->>timelineRevision',
+        (spec as { timelineRevision: string }).timelineRevision);
+      const { error } = await attach;
       if (error) console.warn(`[render:reels]\tcandidate thumb attach failed\t${candidateId}: ${error.message}`);
     } catch (e) {
       console.warn(`[render:reels]\tcandidate thumb attach failed\t${candidateId}`, e);
@@ -379,7 +409,7 @@ async function main(): Promise<void> {
 
   let query = supabase
     .from('production_jobs')
-    .select('id,post_candidate_id,production_type,status,source_asset_ids,instructions,reel_specification')
+    .select('id')
     .eq('production_type', 'reel')
     .eq('status', 'queued')
     .order('created_at', { ascending: true });
@@ -392,7 +422,7 @@ async function main(): Promise<void> {
 
   if (error) throw new Error(error.message);
 
-  const list = (jobs ?? []) as ProductionJobRow[];
+  const list = jobs ?? [];
   if (singleCandidateId && list.length === 0) {
     console.log(`[render:reels]\tno queued job for candidate ${singleCandidateId}`);
     return;
@@ -411,19 +441,21 @@ async function main(): Promise<void> {
   const drive = await getDriveClient();
 
   for (const job of list) {
+    const claim = { id: job.id, token: randomUUID() };
     try {
-      const claimed = await tryClaimJob(supabase, job.id);
+      const claimed = await tryClaimJob(supabase, claim);
       if (!claimed) {
         console.log(`[render:reels]\tskip (already claimed)\t${job.id}`);
         continue;
       }
-      await processOneJob(supabase, drive, job, defaultTextStyle);
+      await processOneJob(supabase, drive, claimed, claim, defaultTextStyle);
       console.log(`[render:reels]\tdone\t${job.id}`);
     } catch (e) {
+      if (e instanceof SupersededRender) continue;
       const msg = e instanceof Error ? e.message : String(e);
       console.error(`[render:reels]\tfail\t${job.id}\t${msg}`);
       try {
-        await setJob(supabase, job.id, {
+        await setJob(supabase, claim, {
           status: 'failed',
           error_message: msg,
         });

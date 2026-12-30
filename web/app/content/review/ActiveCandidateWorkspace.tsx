@@ -79,6 +79,7 @@ export function ActiveCandidateWorkspace({
       />
       {isReel ? (
         <ProductionJobCard
+          key={candidate.id}
           candidate={candidate}
           layout="workspace"
           onVariantCreated={onVariantCreated}

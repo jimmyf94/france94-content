@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { matchesTimelineRevision, TIMELINE_RENDER_STRATEGY } from '@fr94/publishing/reel-publish';
 
 import { assertReviewAuthorized } from '@/lib/review-auth';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
@@ -46,5 +47,19 @@ export async function GET(
     return NextResponse.json({ error: 'Not found' }, { status: 404 });
   }
 
-  return NextResponse.json({ job: data });
+  const job = data as unknown as {
+    production_type: string;
+    status: string;
+    reel_specification: { timeline?: unknown } | null;
+    render_strategy: string | null;
+  };
+  if (job.production_type === 'reel' && job.status === 'produced') {
+    const { data: current, error: err } = await supabase.from('post_candidates')
+      .select('reel_instructions').eq('id', candidateId).maybeSingle();
+    if (err || !current || !matchesTimelineRevision(current.reel_instructions, job.reel_specification) ||
+        (job.reel_specification?.timeline && job.render_strategy !== TIMELINE_RENDER_STRATEGY)) {
+      return NextResponse.json({ error: 'No render for the current edit.' }, { status: 404 });
+    }
+  }
+  return NextResponse.json({ job: data }, { headers: { 'Cache-Control': 'private, no-store' } });
 }

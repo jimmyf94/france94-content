@@ -25,3 +25,4 @@ logs/backfill-nohup.out
 !supabase/tests/studio_music.sql
 !supabase/migrations/20261220152000_story_options.sql
 !supabase/migrations/20261220153000_weekly_grid_remix.sql
+!supabase/migrations/20261221190000_story_workout_timing.sql

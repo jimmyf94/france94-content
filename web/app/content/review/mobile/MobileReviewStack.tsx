@@ -520,6 +520,7 @@ function MobileCandidateView({
         />
         {candidate.post_type === 'reel' && (
           <ProductionJobCard
+            key={candidate.id}
             candidate={candidate}
             media={media}
             onVariantCreated={onVariantCreated}

@@ -112,7 +112,7 @@ async function ensureJobForApprovedCandidate(
 ): Promise<string | null> {
   const caption = igCaption(buildPublishingCaption(candidate));
   const resolved = await resolveCandidateMedia(supabase, candidate);
-  const reelRender = await findProducedReelRender(supabase, candidate.id);
+  const reelRender = await findProducedReelRender(supabase, candidate.id, candidate.reel_instructions);
   const el = assessPublishingEligibility(candidate, resolved, {
     hasProducedReelRender: reelRender != null,
   });

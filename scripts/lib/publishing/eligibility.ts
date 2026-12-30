@@ -1,4 +1,4 @@
-import { isClipBasedReel } from './reel-publish.js';
+import { isClipBasedReel, requiresTimelineRender } from './reel-publish.js';
 import type {
   EligibilityResult,
   PostCandidateRow,
@@ -84,6 +84,9 @@ export function assessPublishingEligibility(
   }
 
   if (publishType === 'reel') {
+    if (requiresTimelineRender(candidate.reel_instructions) && !ctx?.hasProducedReelRender) {
+      return { ok: false, reason: 'Render the latest timeline edit before publishing this Reel.' };
+    }
     const clipReel = isClipBasedReel(candidate);
     if (clipReel && !ctx?.hasProducedReelRender) {
       return {

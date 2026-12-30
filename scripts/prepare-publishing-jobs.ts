@@ -37,7 +37,7 @@ import {
   updatePublishingJob,
   uploadPublicMedia,
 } from './lib/publishing/index.js';
-import { findProducedReelRender, parseReelTrialGraduationStrategy, type ReelTrialGraduationStrategy } from './lib/publishing/reel-publish.js';
+import { findProducedReelRender, parseReelTrialGraduationStrategy, requiresTimelineRender, type ReelTrialGraduationStrategy } from './lib/publishing/reel-publish.js';
 import { isStageableCandidateStatus } from './lib/publishing/staging-gates.js';
 import type { PostCandidateRow, PreparedMediaItem, PublishType } from './lib/publishing/types.js';
 import {
@@ -156,6 +156,7 @@ async function prepareMediaForJob(params: {
   jobId: string;
   candidateId: string;
   resolved: Awaited<ReturnType<typeof resolveCandidateMedia>>;
+  reelRender: Awaited<ReturnType<typeof findProducedReelRender>>;
 }): Promise<PreparedMediaItem[]> {
   const { supabase, drive, jobId, candidateId, resolved } = params;
   pubLog('media prep start', { jobId, candidateId, assetCount: resolved.length });
@@ -165,7 +166,7 @@ async function prepareMediaForJob(params: {
   const maxBytes = maxPublishingFileBytes();
 
   // Reels with a produced render publish the rendered MP4, not raw Drive sources.
-  const reelRender = await findProducedReelRender(supabase, candidateId);
+  const { reelRender } = params;
   if (reelRender) {
     pubLog('using rendered reel output', { jobId, candidateId, url: reelRender.url });
     const prepared: PreparedMediaItem[] = [
@@ -560,7 +561,7 @@ export async function processPublishingJob(supabase: SupabaseClient, jobId: stri
     count: resolved.length,
     first_drive: resolved[0]?.drive_file_id?.slice(0, 12) ?? null,
   });
-  const reelRender = await findProducedReelRender(supabase, cand.id);
+  const reelRender = await findProducedReelRender(supabase, cand.id, cand.reel_instructions);
   const el = assessPublishingEligibility(cand, resolved, {
     hasProducedReelRender: reelRender != null,
   });
@@ -598,6 +599,16 @@ export async function processPublishingJob(supabase: SupabaseClient, jobId: stri
   if (jobFresh) jobRow = jobFresh as unknown as PublishingJobPrepRow;
 
   let prepared = parsePreparedMedia(jobRow.prepared_media);
+  if (requiresTimelineRender(cand.reel_instructions) &&
+      ((prepared.length > 0 && (prepared.length !== 1 || prepared[0]?.public_url !== reelRender?.url)) ||
+       (jobRow.instagram_creation_id && !prepared.length))) {
+    // An Instagram container already created for another edit cannot be repointed.
+    await updatePublishingJob(supabase, jobId, {
+      status: 'failed',
+      error_message: 'The prepared Reel is an older edit. Unstage it and prepare the current render.',
+    });
+    return;
+  }
   const hasMedia = prepared.length > 0 && !force;
   pubLog('media checkpoint', { jobId, hasMedia, preparedCount: prepared.length, force });
 
@@ -611,6 +622,7 @@ export async function processPublishingJob(supabase: SupabaseClient, jobId: stri
         jobId,
         candidateId: cand.id,
         resolved,
+        reelRender,
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
