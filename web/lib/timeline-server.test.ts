@@ -10,6 +10,7 @@ import { GET, PATCH } from '../app/api/content-review/candidates/[id]/timeline/r
 import { GET as search } from '../app/api/content-review/candidates/[id]/timeline/assets/route';
 import { POST as render } from '../app/api/content-review/candidates/[id]/render-reel/route';
 import { GET as download } from '../app/api/content-review/production-jobs/by-candidate/[candidateId]/download/route';
+import { PATCH as decide } from '../app/api/content-review/candidates/[id]/route';
 import { asTimelineAsset, validateTimelineAssets, type TimelineAsset } from './timeline-assets';
 import { encodeTimelineAudio, MAX_AUDIO_BYTES } from './timeline-audio';
 import { fromOriginalSources, timelineLock, timelineState } from './timeline-server';
@@ -234,4 +235,14 @@ test('a failed dispatch leaves a retryable job without touching any worker alrea
   assert.equal(failed?.body.status, 'failed');
   assert.equal(failed?.query.get('status'), 'eq.queued');
   assert.equal(failed?.query.get('reel_specification->>timelineRevision'), 'eq.' + timelineRevision);
+});
+
+test('approval cannot reserve an edited Reel against an earlier render', async t => {
+  const { calls, row } = fixture(t);
+  row.reel_instructions.timelineEdited = true;
+  row.reel_instructions.timelineRevision = randomUUID();
+  const response = await decide(request({ status: 'approved' }, 'PATCH', ''), ctx);
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /Render your latest edit/);
+  assert.ok(calls.every(c => c.method === 'GET'));
 });

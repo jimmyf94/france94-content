@@ -1,6 +1,8 @@
 import type { drive_v3 } from 'googleapis';
 
 import { extractDriveVideoPosterJpeg } from '@fr94/drive-video-poster';
+import { getDriveFileThumbnailLink } from '@fr94/review-folder-thumbnail';
+import { fetchDriveThumbnailJpeg } from '@/lib/fetch-drive-thumbnail-jpeg';
 
 import { isVideoMime } from '@/lib/asset-media-urls';
 import {
@@ -48,15 +50,22 @@ export async function generateAssetVideoPoster(
     const again = getCachedAssetPoster(assetId);
     if (again) return again;
 
-    const jpeg = await withPosterGenerationSlot(() =>
-      withDriveRetry(() =>
+    // The timeline and picker can ask for many posters at once. Use Drive's
+    // preview before fetching a whole video for local frame extraction.
+    const jpeg = await withPosterGenerationSlot(async () => {
+      const link = await getDriveFileThumbnailLink(drive, driveFileId);
+      if (link) {
+        const preview = await fetchDriveThumbnailJpeg(link, 800);
+        if (preview) return preview;
+      }
+      return withDriveRetry(() =>
         extractDriveVideoPosterJpeg(drive, driveFileId, {
           mimeType: params.mimeType,
           name: params.name,
           maxWidth: 800,
         }),
-      ),
-    );
+      );
+    });
 
     if (jpeg && jpeg.length > 0) {
       setCachedAssetPoster(assetId, jpeg);

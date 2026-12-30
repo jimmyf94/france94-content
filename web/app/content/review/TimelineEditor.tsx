@@ -278,7 +278,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         <h3>Sequence <span>{t.clips.length}</span></h3>
         {t.clips.map((s,i)=><button key={s.id} aria-current={i===index} onClick={()=>jump(i)}>
           <img alt="" src={src(s)} loading="lazy" />
-          <span><b>{s.name}</b><small>{seconds(clipFrames(s))}s · {s.overlays.length} layers</small></span>
+          <span><b>{s.name}</b><small>{seconds(clipFrames(s))}s · {s.overlays.length} {s.overlays.length===1?'layer':'layers'}</small></span>
         </button>)}
         <button className={css.add} onClick={()=>browse('insert')}>＋ Insert after shot {index+1}</button>
       </aside>
@@ -304,6 +304,19 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
            track?<AudioInspector track={track} length={n} patch={patchSound} />:
             <>
               <button className={css.replace} onClick={()=>browse('replace')}>Replace footage</button>
+              {clip.kind==='video' && clip.sourceFrames>clipFrames(clip) &&
+                <label className={css.range}>
+                  <span>Slide cut in source<output>{seconds(clip.inFrame)}–{seconds(clip.outFrame)} s</output></span>
+                  <input type="range" min={0} step={1} max={clip.sourceFrames-clipFrames(clip)} value={clip.inFrame}
+                    aria-label="Slide cut in source" aria-valuetext={seconds(clip.inFrame)+' seconds'}
+                    title="Change the part of the video used without moving your cuts or titles"
+                    onChange={e=>{
+                      const inFrame=Number(e.target.value);
+                      const next={...clip,inFrame,outFrame:inFrame+clipFrames(clip)};
+                      apply({...t,clips:t.clips.map(c=>c.id===clip.id?next:c)},clip.id,start,'slip-'+clip.id);
+                    }}/>
+                  <small>Keep this shot at {seconds(clipFrames(clip))}s</small>
+                </label>}
               <div className={css.fields}>
                 <TimeField name="In · s" value={clip.inFrame} min={0} max={clip.outFrame-1} onSet={v=>trim(clip.id,'in',v-clip.inFrame)}/>
                 <TimeField name="Out · s" value={clip.outFrame} min={clip.inFrame+1} max={clip.sourceFrames} onSet={v=>trim(clip.id,'out',v-clip.outFrame)}/>

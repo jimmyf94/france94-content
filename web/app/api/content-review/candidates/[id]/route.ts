@@ -17,6 +17,7 @@ import {
   extractTitleOverlayFromCandidate,
 } from '@fr94/candidate-collision';
 import { buildPublishingCaption } from '@fr94/publishing/caption';
+import { findProducedReelRender, requiresTimelineRender } from '@fr94/publishing/reel-publish';
 import { updatePublishingJob } from '@fr94/publishing/publishing-state';
 import { normalizeOverlayEndSec, normalizeReelSpecOverlay, normalizeTimedOverlayCues, parseTimedOverlayCues, resolveReelTextStyle } from '@fr94/reel-text-style';
 import { loadAutoReelRenderEnabled } from '@fr94/pipeline-settings';
@@ -198,13 +199,12 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     re_render,
   } = parsed.data;
   const now = new Date().toISOString();
-  const reviewedBy = await getCurrentUserEmail(req);
 
   const supabase = getSupabaseServiceRole();
   // The timeline editor owns timing and picture layers once a Reel has
   // a timeline. A stale legacy form must not silently overwrite it.
   let previousReel: Record<string, unknown> = {};
-  if (reel_instructions !== undefined || re_render === true) {
+  if (reel_instructions !== undefined || re_render === true || status === 'approved') {
     const { data: current, error } = await supabase.from('post_candidates')
       .select('reel_instructions').eq('id', id).maybeSingle();
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
@@ -212,11 +212,17 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     if (current.reel_instructions && typeof current.reel_instructions === 'object') {
       previousReel = current.reel_instructions;
     }
-    if (previousReel.timeline || previousReel.timelineEdited) {
+    if ((reel_instructions !== undefined || re_render === true) &&
+        (previousReel.timeline || previousReel.timelineEdited)) {
       return NextResponse.json({ error: 'Edit and render this Reel in the timeline.' }, { status: 409 });
+    }
+    if (status === 'approved' && requiresTimelineRender(previousReel) &&
+        !await findProducedReelRender(supabase, id, previousReel)) {
+      return NextResponse.json({ error: 'Render your latest edit before approving this Reel.' }, { status: 409 });
     }
   }
 
+  const reviewedBy = await getCurrentUserEmail(req);
   if (status === 'approved' && override_collision === true) {
     const { error: ovErr } = await supabase
       .from('post_candidates')
@@ -409,6 +415,10 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     .update(update)
     .eq('id', id);
   if (mergedReel !== undefined || re_render === true) write = write.is('reel_instructions->>timelineRevision', null);
+  if (status === 'approved') {
+    const revision = 'reel_instructions->>timelineRevision';
+    write = previousReel.timelineRevision ? write.eq(revision, previousReel.timelineRevision) : write.is(revision, null);
+  }
   const { data, error } = await write.select(POST_CANDIDATE_DETAIL_COLUMNS).maybeSingle();
 
   if (error) {
@@ -587,7 +597,9 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
           existingStatus == null ||
           existingStatus === 'failed' ||
           existingStatus === 'needs_manual_production';
-        if (shouldQueue)
+        // Timeline exports are explicit. Unchanged drafts retain their original
+        // MP4 and edited drafts already have a checked render at approval.
+        if (shouldQueue && !riRaw.timeline)
           void supabase
             .from('production_jobs')
             .upsert(

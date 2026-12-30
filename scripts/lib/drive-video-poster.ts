@@ -51,12 +51,13 @@ export async function extractDriveVideoPosterJpeg(
       const inputPath = path.join(dir, `input.${ext}`);
       fs.writeFileSync(inputPath, buffer);
 
-      const probe = await probeVideo(inputPath);
-      const duration = probe.durationSeconds;
+      // Some serverless routes ship only ffmpeg. A missing duration should
+      // still allow a frame from the beginning of the clip.
+      const duration = await probeVideo(inputPath).then(p => p.durationSeconds).catch(() => null);
       const t =
         duration != null && duration > 0
           ? Math.min(Math.max(duration * 0.1, 0.25), Math.max(duration - 0.1, 0.25))
-          : 0.5;
+          : 0;
 
       const framePath = await extractPosterFrame(inputPath, t, dir, maxWidth);
       if (!framePath || !fs.existsSync(framePath)) return null;
