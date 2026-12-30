@@ -14,8 +14,12 @@ function loginRedirect(req: NextRequest, path: string, error?: string): NextResp
 export async function middleware(req: NextRequest) {
   const path = req.nextUrl.pathname;
   const res = NextResponse.next({ request: req });
-  const next = path.startsWith('/content/weekly-reels/') && req.nextUrl.searchParams.get('music') === 'compare'
-    ? path + req.nextUrl.search : path;
+  let next = path;
+  if (path.startsWith('/content/weekly-reels/') && req.nextUrl.searchParams.get('music') === 'compare') {
+    next += req.nextUrl.search;
+  } else if (path === '/content/review/settings' && req.nextUrl.searchParams.get('ingest') === 'manual') {
+    next += '?ingest=manual';
+  }
 
   const supabase = createSupabaseMiddlewareClient(req, res);
   const {
