@@ -481,11 +481,13 @@ function TransformFields({value:v,change,shot}:{value:Transform;shot?:boolean;ch
   return <>
     <h3>Framing <button onClick={()=>change({...centered})}>Reset</button></h3>
     {shot&&<div className={css.presetActions}>
-      <button aria-pressed={v.fit!=='contain'} onClick={()=>change({...centered,fit:'cover'})}>Fill frame</button>
-      <button aria-pressed={v.fit==='contain'} onClick={()=>change({...centered,fit:'contain'})}>Fit inside</button>
+      <button aria-pressed={v.fit!=='contain'} onClick={()=>change({...v,...centered,fit:'cover'})}>Fill frame</button>
+      <button aria-pressed={v.fit==='contain'} onClick={()=>change({...v,...centered,fit:'contain'})}>Fit inside</button>
     </div>}
     <Range name="Scale" unit="%" min={10} max={300} value={Math.round(v.scale*100)}
       onSet={scale=>change({...v,scale:scale/100},'scale')}/>
+    {shot&&<Range name="Shot opacity" unit="%" min={0} max={100} value={Math.round((v.opacity??1)*100)}
+      onSet={opacity=>change({...v,opacity:opacity/100},'opacity')}/>}
     <Range name="Horizontal position" min={0} max={1080} value={v.x} onSet={x=>change({...v,x},'x')}/>
     <Range name="Vertical position" min={0} max={1920} value={v.y} onSet={y=>change({...v,y},'y')}/>
     <p>Drag the picture to move it. Pull a corner to resize.</p>

@@ -8,8 +8,8 @@ import css from './TimelineTransform.module.css';
 type Transform = NonNullable<TimelineClip['transform']>;
 export type TransformChange = (t:typeof centered,phase:'preview'|'commit'|'cancel')=>void;
 const clamp=(v:number,lo:number,hi:number)=>Math.max(lo,Math.min(v,hi));
-export function mediaStyle({x,y,scale,fit='cover'}:Transform=centered):CSSProperties {
-  return {inset:'auto',left:x/10.8+'%',top:y/19.2+'%',objectFit:fit,
+export function mediaStyle({x,y,scale,fit='cover',opacity}:Transform=centered):CSSProperties {
+  return {inset:'auto',left:x/10.8+'%',top:y/19.2+'%',objectFit:fit,opacity,
     transform:'translate(-50%, -50%) scale('+scale+')'};
 }
 

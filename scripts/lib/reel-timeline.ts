@@ -45,7 +45,7 @@ const overlay = z.object({
 const clip = z.object({
   id, assetId, name, kind: z.enum(['video','image']),
   inFrame: frame, outFrame: frame, sourceFrames: frame, volume,
-  transform: transform.extend({ fit: z.enum(['cover','contain']).optional() }).optional(),
+  transform: transform.extend({ fit: z.enum(['cover','contain']).optional(), opacity: volume.optional() }).optional(),
   overlays: z.array(overlay).max(48),
 }).strict();
 const audio = z.object({

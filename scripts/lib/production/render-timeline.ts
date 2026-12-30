@@ -213,9 +213,9 @@ async function shot(
   const args: string[] = [];
   const { video, clock, lead, stop, hasAlpha } = movie(args, input, clip.inFrame, frames, still, 'shot ' + (index + 1));
   const transform = clip.transform ?? centred;
-  const composite = hasAlpha || transform.fit === 'contain' || transform.scale !== 1 ||
+  const composite = hasAlpha || (transform.opacity ?? 1) < 1 || transform.fit === 'contain' || transform.scale !== 1 ||
     transform.x !== centred.x || transform.y !== centred.y;
-  const graph = ['[0:V:0]' + clock + ',' + resize(transform, video, composite) + (composite ? '[main]' : '[v0]')];
+  const graph = ['[0:V:0]' + clock + ',' + resize(transform, video, composite, transform.opacity) + (composite ? '[main]' : '[v0]')];
   if (composite) {
     graph.push('color=black:s=1080x1920:r=30,trim=end_frame=' + frames + '[matte]');
     graph.push('[matte][main]overlay=' + position(transform) + ':shortest=1[v0]');

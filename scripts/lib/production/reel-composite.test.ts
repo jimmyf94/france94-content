@@ -113,7 +113,7 @@ test('Fit and Fill transform both the primary photo and footage, with independen
       timeline: { version: 1, audio: [], clips: [
         shot(photo, 8, { scale: 0.5, x: 270, y: 700 }),
         { ...shot(src, 8, { scale: 0.5, x: 810, y: 700, fit: 'contain' }), kind: 'video' },
-        shot(photo, 8, { scale: 2, x: 540, y: 240, fit: 'contain' }),
+        shot(photo, 8, { scale: 2, x: 540, y: 240, fit: 'contain', opacity:0.5 }),
       ], layers: [
         film(src, 2, 14, { inFrame: 27, volume: 0.8, x: 540, y: 1750, scale: 0.4 }),
         film(src, 15, 23, { inFrame: 30, volume: 0, x: 540, y: 1750, scale: 0.4 }),
@@ -129,7 +129,8 @@ test('Fit and Fill transform both the primary photo and footage, with independen
     near(rgb(9, 27, 70), black);
     near(rgb(9, 75, 70), white);
     near(rgb(9, 75, 95), black);
-    near(rgb(17, 8, 70), white);
+    near(rgb(17, 8, 70), [127,127,127]);
+    near(rgb(17, 54, 175), white); // the upper video remains fully bright
     near(rgb(17, 8, 90), black);
     near(rgb(9, 54, 175), white);
     near(rgb(14, 54, 175), black);
