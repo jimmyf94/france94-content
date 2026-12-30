@@ -1,0 +1,102 @@
+.picker, .style label {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.heading, .picker .trigger, .picker .upload, .picker .option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.heading { justify-content: space-between; }
+.picker .upload {
+  padding: 2px 0 2px 8px;
+  color: var(--accent);
+  font-size: 11px;
+  background: transparent;
+  border: none;
+  gap: 5px;
+}
+.picker .trigger, .picker .option {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 5px 9px;
+  font-size: 13px;
+  text-align: left;
+}
+.picker .trigger { background: #0b0b0e; }
+.picker .trigger[aria-expanded="true"] { border-color: var(--accent); }
+.name {
+  flex: 1;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sample {
+  font-size: 17px;
+  font-weight: normal;
+  line-height: 24px;
+  max-width: 82px;
+  overflow: hidden;
+  font-variant-numeric: normal;
+}
+.menu {
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  padding: 8px;
+  display: grid;
+  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.menu small { font-size: 10px; text-align: center; padding-top: 6px; border-top: 1px solid var(--border); }
+.list {
+  max-height: clamp(140px, 26vh, 286px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.list p { padding: 12px 0; text-align: center; }
+.category {
+  text-transform: uppercase;
+  letter-spacing: .1em;
+  font-size: 10px;
+  padding: 9px 7px 5px;
+  font-weight: 650;
+}
+.picker .option {
+  font-size: 12px;
+  font-weight: 500;
+  background: transparent;
+  padding: 4px 7px;
+  border-color: transparent;
+  border-radius: 5px;
+}
+.picker .option[data-active="true"], .picker .option:hover { background: #303035; }
+.picker .option[aria-selected="true"], .style .italic[aria-pressed="true"] {
+  background: var(--accent-muted);
+  color: var(--accent);
+  border-color: #986d2a;
+}
+.mark { width: 12px; }
+.style {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 38px 58px;
+  gap: 9px;
+  align-items: end;
+}
+.style label select { font-weight: 600; min-height: 36px; }
+.style .italic {
+  height: 36px;
+  padding: 0;
+  font: bold italic 20px/1 Georgia, serif;
+}
+@media (pointer: coarse), (max-width: 680px) {
+  .picker .upload { min-height: 34px; }
+  .picker .trigger, .picker .option, .style .italic, .style label select { min-height: 44px; }
+  .style { grid-template-columns: minmax(0, 1fr) 44px 48px; }
+  .style label select, .menu input[type="search"] { font-size: 16px; }
+}

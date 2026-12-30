@@ -224,7 +224,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   }
   function addText(){
     const text:TimelineOverlay={id:uid(),kind:'text',text:'New title',start:frame,
-      end:cursor.start+clipFrames(cursor.item),color:'#ffffff',size:80,y:1120};
+      end:cursor.start+clipFrames(cursor.item),color:'#ffffff',size:80,y:1120,font:'poppins',weight:700};
     apply({...t,layers:[...(t.layers??[]),text]},text.id);
     setPicker(null);setMobilePanel(true);
   }
@@ -383,7 +383,7 @@ function TitleInspector({cue,length,patch}:{cue:TimelineOverlay;length:number;pa
   return <>
     {cue.kind==='graphic'?<>
       <p>Converting keeps the wording and timing. It replaces the artwork, including any logo and shading on this layer, with plain text. Undo restores it.</p>
-      <button onClick={()=>patch({kind:'text',assetId:undefined,enterFrames:undefined})}>Convert to text</button>
+      <button onClick={()=>patch({kind:'text',assetId:undefined,enterFrames:undefined,font:'poppins',weight:700})}>Convert to text</button>
     </>:<TextStyleFields cue={cue} patch={patch}/>}
     <div className={css.fields}>
       <TimeField name="Start in Reel · s" value={cue.start} min={0} max={cue.end-1} onSet={start=>patch({start})}/>

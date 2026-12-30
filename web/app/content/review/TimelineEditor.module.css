@@ -72,6 +72,8 @@
 }
 .screen img,.screen video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .buffer{position:absolute;inset:0;background:#111119b3;display:grid;place-items:center;font-size:11px}
+.fontStatus{position:absolute;bottom:6%;left:5%;right:5%;padding:5px 8px;background:#09090bd4;border-radius:4px;text-align:center;font-size:12px;animation:showStatus .1s .25s backwards}
+@keyframes showStatus {from {opacity:0} to {opacity:1}}
 .transport{justify-content:center;padding:0 7px 12px;gap:6px;min-height:40px}
 .transport output{padding:0 6px;font:12px ui-monospace,monospace}
 .transport output span{color:var(--muted)}

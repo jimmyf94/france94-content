@@ -1,67 +1,26 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { TimelineOverlay } from '@fr94/reel-timeline';
+import { TimelineFontPicker } from './TimelineFontPicker';
 import css from './TimelineText.module.css';
 
-type Font = NonNullable<TimelineOverlay['font']>;
 type StyleProps = {
   cue: TimelineOverlay;
   patch: (values: Partial<TimelineOverlay>, batch?: string) => void;
 };
 
-const fonts = {
-  sans: { label: 'Arial', family: 'Arial, "Liberation Sans", sans-serif' },
-  serif: { label: 'Times New Roman', family: '"Times New Roman", "Liberation Serif", serif' },
-  mono: { label: 'Courier New', family: '"Courier New", "Liberation Mono", monospace' },
-  condensed: { label: 'Arial Condensed', family: 'Arial, "Liberation Sans", sans-serif' },
-} satisfies Record<Font, { label: string; family: string }>;
-
 const defaultOpacity = 0.8;
 const defaultWidth = 4;
 
-/** Match the renderer in 1080 × 1920 coordinates, independent of preview size. */
-export function Caption({ cue }: { cue: TimelineOverlay }) {
-  const { font = 'sans', text, size, y } = cue;
-  const family = fonts[font].family;
-  const squeeze = font === 'condensed' ? 0.75 : 1;
-  const [width, setWidth] = useState(0);
-  useLayoutEffect(() => {
-    const ctx = document.createElement('canvas').getContext('2d');
-    if (!ctx) return;
-    ctx.font = 'bold ' + size + 'px ' + family;
-    setWidth(Math.max(...text.split('\n').map(line => ctx.measureText(line).width)) * squeeze);
-  }, [text, size, family, squeeze]);
-
-  const lines = text.split('\n');
-  const fit = Math.min(1, 920 / Math.max(1, width));
-  const lineHeight = size * fit * 1.16;
-  const w = width * fit + 52;
-  const h = lines.length * lineHeight + 28;
-  const outline = cue.outline ? cue.outlineWidth ?? defaultWidth : 0;
-  return (
-    <svg className={css.caption} viewBox="0 0 1080 1920" aria-hidden="true">
-      {cue.background && <rect x={540 - w/2} y={y - h/2} width={w} height={h} rx={14}
-        fill={cue.background} fillOpacity={cue.backgroundOpacity ?? defaultOpacity} />}
-      <g transform={'translate(540 ' + y + ') scale(' + squeeze + ' 1)'} fill={cue.color}
-        fontFamily={family} fontSize={size * fit} fontWeight="bold" textAnchor="middle"
-        stroke={outline ? cue.outline : 'none'} strokeWidth={outline * 2} strokeLinejoin="round"
-        paintOrder="stroke fill" filter="drop-shadow(0 4px 5px rgb(0 0 0 / 85%))">
-        {lines.map((line, i) => <text key={i} x="0"
-          y={(i - (lines.length - 1) / 2) * lineHeight + size * fit * 0.34}>{line}</text>)}
-      </g>
-    </svg>
-  );
-}
-
-function Slider({ name, value, min, max, unit = '', onChange }: {
-  name: string; value: number; min: number; max: number; unit?: string;
+function Slider({ name, value, min, max, step = 1, unit = '', onChange }: {
+  name: string; value: number; min: number; max: number; step?: number; unit?: string;
   onChange: (value: number) => void;
 }) {
   return (
     <label className={css.slider}>
       <span>{name}<output>{value}{unit}</output></span>
-      <input type="range" min={min} max={max} value={value} aria-label={name}
+      <input type="range" min={min} max={max} step={step} value={value} aria-label={name}
         aria-valuetext={value + unit} onChange={e => onChange(e.target.valueAsNumber)} />
     </label>
   );
@@ -119,7 +78,6 @@ function Effect({ cue, patch, type }: StyleProps & { type: 'background' | 'outli
 export function TextStyleFields({ cue, patch }: StyleProps) {
   const [text, setText] = useState(cue.text);
   useEffect(() => setText(cue.text), [cue.text]);
-  const font = cue.font ?? 'sans';
   const tooLong = text.split('\n').length > 8;
   return (
     <div className={css.panel}>
@@ -133,17 +91,9 @@ export function TextStyleFields({ cue, patch }: StyleProps) {
         }}
         onBlur={() => setText(cue.text)} />
       {tooLong && <p role="alert">Use up to eight lines per title.</p>}
-      <div className={css.row}>
-        <label className={css.field}>Font
-          <select value={font} aria-label="Font" style={{ fontFamily: fonts[font].family }}
-            onChange={e => patch({ font: e.target.value as Font })}>
-            {Object.entries(fonts).map(([id, choice]) => (
-              <option key={id} value={id} style={{ fontFamily: choice.family }}>{choice.label}</option>
-            ))}
-          </select>
-        </label>
+      <TimelineFontPicker cue={cue} patch={patch}>
         <Swatch name="Text" value={cue.color} onChange={color => patch({ color }, cue.id + '-colour')} />
-      </div>
+      </TimelineFontPicker>
       <div className={css.position}>
         <Slider name="Size" min={24} max={180} value={cue.size} onChange={size => patch({ size }, cue.id + '-size')} />
         <label className={css.field}>Placement
@@ -152,6 +102,12 @@ export function TextStyleFields({ cue, patch }: StyleProps) {
             <option value="400">Top</option><option value="960">Centre</option><option value="1420">Bottom</option>
           </select>
         </label>
+      </div>
+      <div className={css.spacing}>
+        <Slider name="Letter spacing" min={-10} max={32} step={0.5} value={cue.letterSpacing ?? 0} unit=" px"
+          onChange={letterSpacing => patch({ letterSpacing }, cue.id + '-spacing')} />
+        <Slider name="Line height" min={70} max={200} value={Math.round((cue.lineHeight ?? 1.16) * 100)} unit="%"
+          onChange={value => patch({ lineHeight: value / 100 }, cue.id + '-leading')} />
       </div>
       <Slider name="Vertical position" min={0} max={1920} value={cue.y} onChange={y => patch({ y }, cue.id + '-y')} />
       <div className={css.effects}>

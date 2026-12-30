@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { listCustomFonts } from '@fr94/reel-font-storage';
 import { getTimelineLayers, MAX_TIMELINE_FRAMES, TIMELINE_FPS, timelineAssetIds, type ReelTimeline } from '@fr94/reel-timeline';
 
 export type TimelineAsset = {
@@ -79,4 +80,16 @@ export function validateTimelineAssets(timeline: ReelTimeline, assets: Map<strin
 
 export async function checkTimelineSources(db: SupabaseClient, timeline: ReelTimeline) {
   validateTimelineAssets(timeline, await timelineAssets(db, timelineAssetIds(timeline)));
+  const fonts = new Set<string>();
+  for (const cue of getTimelineLayers(timeline)) {
+    if (cue.kind === 'text' && cue.font?.startsWith('custom-')) fonts.add(cue.font);
+  }
+  if (!fonts.size) return;
+  const library = await listCustomFonts(db).catch(() => {
+    throw new TimelineError('Could not verify uploaded fonts. Try again.', 503);
+  });
+  for (const font of library) fonts.delete(font.id);
+  if (fonts.size) {
+    throw new TimelineError('An uploaded font is missing. Choose another font or upload it again.', 422);
+  }
 }

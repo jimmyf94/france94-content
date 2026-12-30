@@ -118,12 +118,14 @@ test('splitting footage alone leaves unselected titles editable as single blocks
 
 test('text style survives a split, invalid paint, font and timing data are rejected', () => {
   const cue = {id:'title',kind:'text' as const,start:23,end:110,text:'Dénia',color:'#ffffff',y:980,
-    size:85,font:'mono' as const,background:'#cc0011',backgroundOpacity:0.6,outline:'#202020',outlineWidth:5};
+    size:85,font:'poppins',weight:600,italic:true,letterSpacing:1.5,lineHeight:1.2,
+    background:'#cc0011',backgroundOpacity:0.6,outline:'#202020',outlineWidth:5};
   const t = parseTimeline({...draft(),layers:[cue]});
   const split = parseTimeline(splitSelection(t,'title',55,()=> 'tail').timeline);
   assert.deepEqual(split.layers,[{...cue,end:55},{...cue,id:'tail',start:55}]);
   for(const patch of [{id:'art'},{end:121},{font:'invalid'},{background:'url(x)'},{outline:'#fff'},
-    {outlineWidth:17},{backgroundOpacity:1.2}]) {
+    {outlineWidth:17},{backgroundOpacity:1.2},{weight:550},{italic:'true'},{lineHeight:0.3},{letterSpacing:34},
+    {font:'custom-../invalid'},{font:'https://example.invalid/font.woff'}]) {
     assert.throws(()=>parseTimeline({...t,layers:[{...cue,...patch}]}));
   }
 });

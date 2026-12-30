@@ -217,7 +217,8 @@ test('saving and reopening a Reel retains the styled title across cuts and both 
   const { row, timeline, timelineRevision } = fixture(t,[sound]);
   const edit = splitSelection(timeline,timeline.clips[0].id,90).timeline;
   edit.layers = [{ id:'title', kind:'text', text:'Étape 1', start:63, end:127,
-    y:980, size:72, font:'serif', color:'#ffffee', outline:'#111111', outlineWidth:3,
+    y:980, size:72, font:'outfit', weight:800, italic:true, letterSpacing:2.5, lineHeight:1.25,
+    color:'#ffffee', outline:'#111111', outlineWidth:3,
     background:'#112244', backgroundOpacity:0.65 }];
   edit.audio = [{ id:'sound', assetId:sound.id, name:'Sound', sourceFrames:245,
     start:0, end:210, inFrame:30, volume:0.8 }];

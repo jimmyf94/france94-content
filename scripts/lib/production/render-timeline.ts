@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { renderCaption } from '../reel-caption.js';
+import { fontUrl, isCustomFont } from '../reel-font-catalog.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -21,78 +23,39 @@ const samplesPerFrame = sampleRate / fps;
 const width = 1080;
 const height = 1920;
 const seconds = (frames: number) => (frames / fps).toFixed(8);
-const transparent = { width, height, channels: 4 as const, background: '#00000000' };
+const wasm = () => readFile(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'));
 
-// Liberation fonts on the Linux worker share the metrics of the browser's
-// Arial, Times New Roman and Courier New. Use actual installed family names
-// so Pango and librsvg choose the same face when measuring and painting.
-function titleFont(mac: string, liberation: string, dejavu: string, fallback: string) {
-  const libFile = 'Liberation' + liberation + '-Bold.ttf';
-  return [
-    { family: mac, file: '/System/Library/Fonts/Supplemental/' + mac + ' Bold.ttf' },
-    ...['liberation2', 'liberation'].map(dir => ({
-      family: 'Liberation ' + liberation, file: '/usr/share/fonts/truetype/' + dir + '/' + libFile,
-    })),
-    { family: dejavu, file: '/usr/share/fonts/truetype/dejavu/' + dejavu.replaceAll(' ', '') + '-Bold.ttf' },
-  ].find(f => existsSync(f.file)) ?? { family: fallback, file: undefined };
-}
-const sans = titleFont('Arial', 'Sans', 'DejaVu Sans', 'sans-serif');
-const fonts = {
-  sans, condensed: sans,
-  serif: titleFont('Times New Roman', 'Serif', 'DejaVu Serif', 'serif'),
-  mono: titleFont('Courier New', 'Mono', 'DejaVu Sans Mono', 'monospace'),
-};
-
-// All markup attributes are allowlisted enum values or validated colors and
-// numbers. The text is a literal XML text node, never an FFmpeg expression.
-async function textLayer(cue: TimelineOverlay): Promise<Buffer> {
-  const { family, file } = fonts[cue.font ?? 'sans'];
-  const squeeze = cue.font === 'condensed' ? 0.75 : 1;
-  const rows = cue.text.replace(/[^\t\n\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '').split('\n');
-  const lines = rows.map(s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
-  // Measuring between two markers includes spaces and side bearings, like
-  // canvas.measureText. Bound the shaping surface for very long unbroken lines.
-  const sample = Math.min(128, Math.floor(12000 / Math.max(1, ...rows.map(s => s.length))));
-  const measure = async (s: string) => (await sharp({ text: {
-    text: `<span font_family="${family}">|${s}|</span>`,
-    font: family + ' Bold ' + sample, fontfile: file, dpi: 72,
-  } }).metadata()).width;
-  const [markers, ...widths] = await Promise.all(['', ...lines].map(measure));
-  const ems = Math.max(1, Math.max(...widths) - markers) * squeeze / sample;
-  const size = Math.min(cue.size, 920 / ems);
-  const leading = size * 1.16;
-  const stroke = cue.outline ? cue.outlineWidth ?? 4 : 0;
-  const svg = (body: string) => Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${body}</svg>`,
-  );
-  const text = lines.map((s, i) => {
-    const y = cue.y + (i - (lines.length - 1) / 2) * leading + size * 0.34;
-    return `<text x="0" y="${y}" xml:space="preserve">${s}</text>`;
-  }).join('');
-  const border = stroke
-    ? `<g stroke="${cue.outline}" stroke-width="${2 * stroke}" stroke-linejoin="round">${text}</g>` : '';
-  const ink = await sharp(svg(
-    `<g transform="translate(${width / 2},0) scale(${squeeze},1)" text-anchor="middle" fill="${cue.color}"` +
-    ` font-family="${family}" font-size="${size}" font-weight="bold">${border}${text}</g>`,
-  )).png().toBuffer();
-  const shadow = await sharp(ink).linear([0, 0, 0, 0.85], [0, 0, 0, 0]).blur(5).png().toBuffer();
-  const layers: sharp.OverlayOptions[] = [];
-  if (cue.background) {
-    const w = size * ems + 52;
-    const h = lines.length * leading + 28;
-    layers.push({ input: svg(
-      `<rect x="${(width - w) / 2}" y="${cue.y - h / 2}" width="${w}" height="${h}" rx="14"` +
-      ` fill="${cue.background}" fill-opacity="${cue.backgroundOpacity ?? 0.8}"/>`,
-    ) });
-  }
-  layers.push({ input: shadow, top: 4, left: 0 }, { input: ink });
-  return sharp({ create: transparent }).composite(layers).png().toBuffer();
+function captionWriter(input: TimelineInput, dir: string) {
+  const fonts = new Map<string, Buffer>();
+  const images = new Map<string, { file: string; top: number }>();
+  return async (cue: TimelineOverlay) => {
+    const cached = images.get(cue.id);
+    if (cached) return cached;
+    const id = cue.font ?? 'sans';
+    const url = fontUrl(id,cue.weight,cue.italic);
+    let bytes = fonts.get(url);
+    if (!bytes) {
+      if (isCustomFont(id)) {
+        if (!input.loadFont) throw new Error('Private font storage is unavailable.');
+        bytes = await input.loadFont(id);
+      } else {
+        bytes = await readFile(new URL('../../../web/public' + url, import.meta.url));
+      }
+      fonts.set(url, bytes);
+    }
+    const { png, top } = await renderCaption(cue,bytes,wasm);
+    const file = path.join(dir,'title-' + images.size + '.png');
+    await writeFile(file,png);
+    images.set(cue.id, {file, top});
+    return {file, top};
+  };
 }
 
 type Source = { path: string; probe?: Awaited<ReturnType<typeof probeVideo>> };
 type TimelineInput = {
   timeline: ReelTimeline;
   loadAsset: (assetId: string) => Promise<Buffer>;
+  loadFont?: (id: string) => Promise<Buffer>;
   onProgress?: (patch: ReelRenderProgressPatch) => void | Promise<void>;
 };
 
@@ -132,7 +95,7 @@ const ff = (bin: string, dir: string, args: string[]) => run(bin, [
 ], { cwd: dir, timeout: 240_000 });
 
 async function shot(
-  bin: string, dir: string, source: Sources, clip: TimelineClip, index: number, titles: Map<string, string>,
+  bin: string, dir: string, source: Sources, clip: TimelineClip, index: number, title: ReturnType<typeof captionWriter>,
 ): Promise<string> {
   const input = source(clip.assetId);
   const frames = clip.outFrame - clip.inFrame;
@@ -162,24 +125,18 @@ async function shot(
       "crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)'," + scale + ',setsar=1,format=yuv420p[v0]',
   ];
   for (const [j, cue] of clip.overlays.entries()) {
-    let file: string;
+    let file: string, top = 0;
     if (cue.kind === 'graphic' && cue.assetId) {
       file = source(cue.assetId).path;
     } else {
-      // One layer crossing multiple cuts needs only one rasterization.
-      const cached = titles.get(cue.id);
-      file = cached ?? path.join(dir, 'text-' + index + '-' + j + '.png');
-      if (!cached) {
-        await writeFile(file, await textLayer(cue));
-        titles.set(cue.id, file);
-      }
+      ({file,top} = await title(cue));
     }
     args.push('-threads', '1', '-protocol_whitelist', 'file', '-i', file);
     graph.push('[' + (j + 1) + ':v]format=yuva420p[layer' + j + ']');
     // The overlay filter's coordinate counter starts at 1 but enable starts
     // at 0. Use the local timestamp and round to the nearest 4:2:0 pixel pair.
     const y = cue.kind === 'graphic' && cue.enterFrames
-      ? '2*round(4.73*max(0,' + (cue.start + cue.enterFrames) + '-30*t)/2)' : '0';
+      ? '2*round(4.73*max(0,' + (cue.start + cue.enterFrames) + '-30*t)/2)' : String(top);
     graph.push('[v' + j + '][layer' + j + "]overlay=0:'" + y + "':enable='gte(n," + cue.start +
       ')*lt(n,' + cue.end + ")'[v" + (j + 1) + ']');
   }
@@ -239,9 +196,9 @@ export async function renderTimeline(input: TimelineInput) {
   return withTempDir('fr94-timeline-', async dir => {
     const source = await readSources({ ...input, timeline }, dir);
     const files: string[] = [];
-    const titles = new Map<string, string>();
+    const title = captionWriter(input,dir);
     for (const [i, clip] of timeline.clips.entries()) {
-      files.push(await shot(bin, dir, source, clip, i, titles));
+      files.push(await shot(bin, dir, source, clip, i, title));
       await input.onProgress?.(progressForEncode(i + 1, timeline.clips.length));
     }
     await input.onProgress?.(progressForStage('concat'));

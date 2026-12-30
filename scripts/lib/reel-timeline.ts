@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isFont } from './reel-font-catalog.js';
 
 // Inclusive in, exclusive out. Timing is always integer frames, including PNG cues.
 export const TIMELINE_FPS = 30;
@@ -14,7 +15,10 @@ const overlay = z.object({
   enterFrames: z.number().int().min(0).max(5).optional(),
   text: z.string().max(400), start: frame, end: frame,
   color, size: z.number().int().min(24).max(180),
-  font: z.enum(['sans','serif','mono','condensed']).optional(),
+  font: z.string().refine(isFont, 'Choose a font from Studio.').optional(),
+  weight: z.number().int().min(100).max(900).multipleOf(100).optional(),
+  italic: z.boolean().optional(), letterSpacing: z.number().min(-10).max(32).optional(),
+  lineHeight: z.number().min(0.7).max(2).optional(),
   background: color.optional(), backgroundOpacity: z.number().min(0).max(1).optional(),
   outline: color.optional(), outlineWidth: z.number().int().min(0).max(16).optional(),
   y: z.number().int().min(0).max(1920),

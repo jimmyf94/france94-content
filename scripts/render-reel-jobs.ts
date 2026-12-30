@@ -14,6 +14,7 @@ import { fetchDriveFileMedia, maxPublishingFileBytes } from './lib/drive-media-d
 import { formatGoogleDriveApiError } from './lib/google-drive-auth.js';
 import { renderReel, resolveFfmpegBin } from './lib/production/render-reel.js';
 import { renderTimeline } from './lib/production/render-timeline.js';
+import { loadCustomFont } from './lib/reel-font-storage.js';
 import { parseTimeline, timelineAssetIds } from './lib/reel-timeline.js';
 import { matchesTimelineRevision, TIMELINE_RENDER_STRATEGY } from './lib/publishing/reel-publish.js';
 import { heicBufferToJpeg, inferHeicFormat } from './lib/heic-normalize.js';
@@ -294,6 +295,7 @@ async function processOneJob(
   try {
     rendered = timeline ? await renderTimeline({
       timeline,
+      loadFont: id => loadCustomFont(supabase,id),
       loadAsset: async id => {
         const row = byId.get(id)!;
         const bytes = await fetchDriveFileMedia(drive, row.drive_file_id!, maxBytes);
