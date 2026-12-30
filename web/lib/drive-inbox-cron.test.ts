@@ -7,6 +7,7 @@ import { POST } from '../app/api/cron/drive-inbox/route.js';
 function setup(t: TestContext, options: {
   photo?: boolean; githubError?: boolean; driveError?: boolean; alerted?: boolean;
   dispatched?: boolean; started?: boolean; expired?: boolean;
+  waiting?: 'queued' | 'completed' | 'retry' | 'error';
   previews?: boolean; stories?: boolean; storyDispatched?: boolean; weekly?: boolean; weeklyDispatched?: boolean;
 } = {}) {
   Object.assign(process.env, {
@@ -18,6 +19,8 @@ function setup(t: TestContext, options: {
   const ticket = randomUUID();
   const recent = new Date(Date.now() - 60_000).toISOString();
   const old = new Date(Date.now() - 600_000).toISOString();
+  const delayed = new Date(Date.now() - 20 * 60_000).toISOString();
+  const earlier = new Date(Date.now() - 50 * 60_000).toISOString();
   const calls: string[] = [];
   let claimed = false;
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
@@ -39,11 +42,14 @@ function setup(t: TestContext, options: {
         }
         claimed = true;
         return Response.json([{request_id: 7, dispatched_at: options.dispatched ? recent : null,
+          ...(options.waiting ? { dispatched_at: delayed, ingest_run_id: 45,
+            ingest_wait_since: options.waiting === 'retry' ? earlier : delayed } : {}),
           alerted_at: options.alerted ? recent : null,
           ...(options.weekly !== undefined ? { weekly_reels_dispatched_at: options.weeklyDispatched ? recent : null } : {}),
           stories_dispatched_at: options.storyDispatched ? recent : null}]);
       }
       assert.equal(searchParams.get('request_id'), 'eq.7');
+      if (options.waiting && body.dispatched_at) assert.equal(body.ingest_run_id, 46);
       calls.push(...Object.keys(body));
       return new Response(null, {status: 204});
     }
@@ -51,7 +57,7 @@ function setup(t: TestContext, options: {
       calls.push('settings');
       return Response.json([{ auto_ingest_enabled: true, auto_ingest_interval_minutes: 720,
         last_run_status: 'ok', updated_at: recent, last_run_finished_at: recent,
-        last_run_started_at: options.started ? new Date().toISOString() : old }]);
+        last_run_started_at: options.started ? new Date().toISOString() : options.waiting ? earlier : old }]);
     }
     if (pathname === '/token') return Response.json({ access_token: 'test' });
     if (pathname === '/drive/v3/files') {
@@ -91,10 +97,22 @@ function setup(t: TestContext, options: {
       calls.push('prepare');
       return new Response(null, {status: options.githubError ? 403 : 204});
     }
+    if (pathname.startsWith('/repos/example/content/actions/runs/45')) {
+      calls.push(pathname.split('/').pop()!);
+      if (options.waiting === 'error') return new Response(null, { status: 503 });
+      if (pathname.endsWith('/jobs')) return Response.json({ total_count: 1, jobs: [
+        { name: 'tick', run_id: 45, run_attempt: 1, status: 'queued', runner_id: null, runner_name: null, steps: [] },
+      ] });
+      if (pathname.endsWith('/cancel')) return new Response(null, { status: 202 });
+      return Response.json({ id: 45, repository: { full_name: 'example/content' }, run_attempt: 1,
+        path: '.github/workflows/auto-ingest.yml', head_branch: 'main', event: 'workflow_dispatch',
+        status: options.waiting, created_at: delayed });
+    }
     assert.equal(pathname, '/repos/example/content/actions/workflows/auto-ingest.yml/dispatches');
     const { inputs, ref } = JSON.parse(String(init.body));
     assert.equal(ref, 'main');
     calls.push([inputs.stage, inputs.trigger].filter(Boolean).join('/'));
+    if (options.waiting) return Response.json({ workflow_run_id: 46 });
     return new Response(null, { status: options.githubError ? 403 : 204 });
   });
   const post = (value: string = ticket, check = '') => POST(new Request('https://studio.invalid/api/cron/drive-inbox', {
@@ -127,6 +145,33 @@ test('queued worker suppresses a duplicate dispatch', async t => {
   const { calls, post } = setup(t, { photo: true, dispatched: true });
   assert.equal((await post()).status, 200);
   assert.deepEqual(calls, ['settings', 'stories']);
+});
+
+test('a stalled import is cancelled without dispatching over an unconfirmed cancellation', async t => {
+  const { calls, post } = setup(t, { photo: true, waiting: 'queued' });
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(calls, ['settings', '45', 'jobs', '45', 'cancel', 'stories']);
+});
+
+for (const photo of [true, false]) {
+  test('confirmed cancellation rechecks Drive before retrying, photo present = ' + photo, async t => {
+    const { calls, post } = setup(t, { photo, waiting: 'completed' });
+    assert.equal((await post()).status, photo ? 202 : 200);
+    assert.deepEqual(calls, ['settings', '45', 'drive', ...(photo
+      ? ['assets_only/new_media', 'dispatched_at', 'ingest_run_id'] : ['stories'])]);
+  });
+}
+
+test('a second stall backs off without creating another queued import', async t => {
+  const { calls, post } = setup(t, { photo: true, waiting: 'retry' });
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(calls, ['settings', 'stories']);
+});
+
+test('an unavailable GitHub status never creates an extra dispatch or Drive outage notice', async t => {
+  const { calls, post } = setup(t, { photo: true, waiting: 'error' });
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(calls, ['settings', '45', 'stories']);
 });
 
 test('a later overlay starts Story preparation without a new inbox upload', async t => {

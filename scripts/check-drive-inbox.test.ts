@@ -79,6 +79,18 @@ test('quiet inbox skips asset lookup, heartbeat and worker', async t => {
   assert.deepEqual(calls, ['settings', 'oauth', 'drive']);
 });
 
+for (const state of ['running', 'dispatching']) {
+  test('a manual ' + state + ' worker prevents repeat dispatch but can clear a blocked predecessor', async t => {
+    const calls = mockInbox(t, { settings: { last_run_status: state, last_run_started_at: old } });
+    const queued = new Date(now - 20 * 60_000).toISOString();
+    assert.equal(await checkDriveInbox(now, queued, async () => {
+      calls.push('check automatic predecessor');
+      return false;
+    }), 'idle');
+    assert.deepEqual(calls, state === 'running' ? ['settings'] : ['settings', 'check automatic predecessor']);
+  });
+}
+
 test('one unseen video triggers within the retry interval and stops pagination', async t => {
   const calls = mockInbox(t, { pages: [{files: [{ id: 'new', mimeType: 'video/quicktime' }], nextPageToken: 'next'}] });
   assert.equal(await checkDriveInbox(now), 'new_media');

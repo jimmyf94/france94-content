@@ -5,7 +5,7 @@ import {
   type GenerateContentResponse,
 } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { Agent, fetch as undiciFetch } from 'undici';
+import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 
 import { getOrCreatePromptCache } from './gemini-cache.js';
 import { logLlmCall, type LlmCallEntityTag } from './llm-logging.js';
@@ -87,7 +87,9 @@ function ensureGeminiFetchPatch(ms: number): void {
     nativeFetch = globalThis.fetch.bind(globalThis);
   }
 
-  const longAgent = new Agent({
+  // A custom dispatcher must honor the same proxy policy as Node's built-in fetch.
+  const Dispatcher = process.env.NODE_USE_ENV_PROXY === '1' ? EnvHttpProxyAgent : Agent;
+  const longAgent = new Dispatcher({
     connectTimeout: 60_000,
     headersTimeout: ms,
     bodyTimeout: ms,

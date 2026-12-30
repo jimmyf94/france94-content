@@ -93,7 +93,10 @@ async function hasBacklog(now: number): Promise<boolean> {
   return (await pending.json()).length > 0;
 }
 
-export async function checkDriveInbox(now = Date.now(), dispatchedAt?: string | null) {
+export async function checkDriveInbox(
+  now = Date.now(), dispatchedAt?: string | null,
+  stillQueued?: (dispatched: number) => Promise<boolean>,
+) {
   const response = await database('pipeline_settings', {
     singleton: 'eq.true',
     select: 'auto_ingest_enabled,auto_ingest_interval_minutes,last_run_status,last_run_started_at,last_run_finished_at,last_run_summary,updated_at',
@@ -102,15 +105,20 @@ export async function checkDriveInbox(now = Date.now(), dispatchedAt?: string | 
   if (!settings) throw new ProbeError('Missing pipeline settings');
   if (!settings.auto_ingest_enabled) return 'disabled';
 
-  // A manual dispatch can be queued behind this check. Let it run first.
   const lastActivity = Date.parse(settings.updated_at);
   const busy = settings.last_run_status === 'running' || settings.last_run_status === 'dispatching';
-  if (busy && now - lastActivity < 45 * 60_000) return 'idle';
+  const recentWorker = busy && now - lastActivity < 45 * 60_000;
+  if (recentWorker && settings.last_run_status === 'running') return 'idle';
 
-  // Cover the queue before Actions reports 'running'. Retry a lost dispatch after 15 min.
+  // Give Actions time to start. A tracked dispatch must finish before we replace it.
   const dispatched = Date.parse(dispatchedAt ?? '');
   const started = Date.parse(settings.last_run_started_at ?? '');
-  if (now - dispatched < 15 * 60_000 && !(started >= dispatched)) return 'idle';
+  if (Number.isFinite(dispatched) && !(started >= dispatched)) {
+    if (now - dispatched < 15 * 60_000 || await stillQueued?.(dispatched)) return 'idle';
+  }
+  // A manual request queued behind a stalled automatic run still needs the
+  // watchdog to release that run. Never dispatch another worker over it.
+  if (recentWorker) return 'idle';
 
   const reason = settings.last_run_summary?.asset_stop_reason;
   if (reason === 'max_passes' || reason === 'max_runtime') return 'resume';

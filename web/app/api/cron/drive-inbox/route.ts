@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { checkDriveInbox, ProbeError } from '../../../../../scripts/check-drive-inbox';
-import { dispatchGithubWorkflow } from '../../../../lib/github-dispatch';
+import { dispatchGithubWorkflow, recoverQueuedIngest } from '../../../../lib/github-dispatch';
 import { getSupabaseServiceRole } from '../../../../lib/supabase-server';
 
 export const runtime = 'nodejs';
@@ -96,14 +96,26 @@ export async function POST(request: Request) {
     }
   }
 
-  const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at' | 'weekly_reels_dispatched_at') => db.from('drive_inbox_poll')
-    .update({ [key]: new Date(now).toISOString() }).eq('request_id', poll.request_id);
+  const record = (key: 'dispatched_at' | 'alerted_at' | 'stories_dispatched_at' | 'weekly_reels_dispatched_at', runId?: number) =>
+    db.from('drive_inbox_poll').update({
+      [key]: new Date(now).toISOString(),
+      ...(key === 'dispatched_at' && 'ingest_run_id' in poll ? { ingest_run_id: runId ?? null } : {}),
+    }).eq('request_id', poll.request_id);
   const dispatch = (inputs: Record<string, string>) =>
     dispatchGithubWorkflow('auto-ingest.yml', inputs).catch(() => null);
 
   let trigger;
   try {
-    trigger = await checkDriveInbox(now, poll.dispatched_at);
+    trigger = await checkDriveInbox(now, poll.dispatched_at, async dispatched => {
+      // Allow one early recovery, then back off during longer GitHub outages.
+      // The independent database alert keeps the original waiting time.
+      const first = Date.parse(poll.ingest_wait_since ?? '');
+      if (first < dispatched && now - dispatched < 60 * 60_000) return true;
+      if (!poll.ingest_run_id) return false; // Older 204 dispatch, no safe ID to cancel.
+      // A cancellation request is asynchronous. On the next poll, confirm the
+      // terminal status and re-check Drive before dispatching a replacement.
+      return await recoverQueuedIngest(poll.ingest_run_id, now) !== 'finished';
+    });
   } catch (e) {
     // Keep Pushover credentials in Actions. Limit repeated Drive outage alerts.
     if (!poll.alerted_at || now - Date.parse(poll.alerted_at) >= 3_600_000) {
@@ -147,6 +159,6 @@ export async function POST(request: Request) {
   const result = await dispatch({ stage: 'assets_only', trigger });
   if (!result) return failed('GitHub unavailable');
   if (!result.ok) return failed(result.error);
-  if ((await record('dispatched_at')).error) return failed('Dispatched but could not save dispatch time');
+  if ((await record('dispatched_at', result.runId)).error) return failed('Dispatched but could not save dispatch time');
   return Response.json({ result: trigger }, { status: 202 });
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import {
   dispatchPipelineRun,
@@ -116,6 +116,8 @@ export function PipelineSection({
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<PipelinePayload | null>(null);
   const [thresholdDraft, setThresholdDraft] = useState('5');
+  const [manualLink, setManualLink] = useState(false);
+  const inboxButton = useRef<HTMLButtonElement>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -132,6 +134,7 @@ export function PipelineSection({
   }, []);
 
   useEffect(() => {
+    setManualLink(new URLSearchParams(window.location.search).get('ingest') === 'manual');
     let cancelled = false;
     void (async () => {
       setLoading(true);
@@ -210,6 +213,14 @@ export function PipelineSection({
 
   const atThreshold = data != null && data.needs_review_count >= data.auto_pause_threshold;
   const runBusy = isPipelineRunBusy(data?.last_run_status ?? null) || dispatching != null;
+  const inboxReady = !loading && data != null;
+
+  // The alert only navigates. A deliberate button press starts the import.
+  useEffect(() => {
+    if (!manualLink || !inboxReady) return;
+    inboxButton.current?.scrollIntoView({ block: 'center' });
+    inboxButton.current?.focus({ preventScroll: true });
+  }, [manualLink, inboxReady]);
 
   useEffect(() => {
     if (!isPipelineRunBusy(data?.last_run_status)) return;
@@ -427,10 +438,15 @@ export function PipelineSection({
 
           <SettingsCard
             title="Manual run"
-            description="Process the Drive inbox on its own, or include post suggestions with a full run. Neither option publishes posts."
+            description={manualLink
+              ? runBusy
+                ? 'A request is already in progress. You can check its status below.'
+                : 'Tap “Process Drive inbox” to retry the import. Nothing will be published.'
+              : 'Process the Drive inbox on its own, or include post suggestions with a full run. Neither option publishes posts.'}
           >
             <div className="flex flex-wrap gap-3">
               <button
+                ref={inboxButton}
                 type="button"
                 disabled={runBusy}
                 onClick={() => void dispatchRun('assets_only')}
