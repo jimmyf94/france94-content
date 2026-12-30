@@ -90,7 +90,19 @@ export function TextStyleFields({ cue, patch }: StyleProps) {
           if (value.trim() && value.split('\n').length <= 8) patch({ text: value }, cue.id + '-text');
         }}
         onBlur={() => setText(cue.text)} />
-      {tooLong && <p role="alert">Use up to eight lines per title.</p>}
+      {tooLong && <p role="alert">Use up to eight manual lines per title.</p>}
+      <div className={css.position}>
+        <Slider name="Box width" min={200} max={1000} value={cue.boxWidth ?? 920} unit=" px"
+          onChange={boxWidth => patch({ boxWidth }, cue.id + '-width')} />
+        <label className={css.field}>Text flow
+          <select value={cue.wrap === false ? 'fit' : 'wrap'} onChange={e => patch({ wrap: e.target.value === 'wrap' })}>
+            <option value="wrap">Wrap</option>
+            <option value="fit">Shrink</option>
+          </select>
+        </label>
+      </div>
+      {cue.text.includes('\n') && <button type="button" title="Remove manual line breaks and wrap to the box"
+        onClick={() => patch({ text: cue.text.replace(/[ \t]*\n[ \t]*/g, ' '), wrap: true })}>Join lines</button>}
       <TimelineFontPicker cue={cue} patch={patch}>
         <Swatch name="Text" value={cue.color} onChange={color => patch({ color }, cue.id + '-colour')} />
       </TimelineFontPicker>

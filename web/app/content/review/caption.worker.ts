@@ -22,9 +22,9 @@ self.onmessage = async (e: MessageEvent<{key:string;cue:TimelineOverlay}>) => {
   const { key, cue } = e.data;
   try {
     const bytes = await fontBytes(fontUrl(cue.font ?? 'sans', cue.weight, cue.italic));
-    const {png,top,height} = await renderCaption(cue,bytes,wasm);
+    const {png,top,height,boxTop,boxHeight} = await renderCaption(cue,bytes,wasm);
     const image = new Blob([Uint8Array.from(png)],{type:'image/png'});
-    self.postMessage({key,image,top,height});
+    self.postMessage({key,image,top,height,boxTop,boxHeight});
   } catch(error) {
     self.postMessage({key,error:error instanceof Error ? error.message : 'Could not render the title.'});
   }

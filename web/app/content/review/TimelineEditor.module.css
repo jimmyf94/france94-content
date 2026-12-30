@@ -52,6 +52,10 @@
 .settings .layer{display:block;min-height:34px;text-align:left;overflow:hidden;text-overflow:ellipsis}
 .settings .layer b{margin-right:9px;color:#c4b5fd;}
 .settings .remove{background:none;color:#fca5a5}
+.presetActions{display:flex;flex-wrap:wrap;gap:4px}
+.settings .presetActions button{font-size:11px;flex:auto;padding:5px 6px}
+.tools .presets{color:var(--accent);border-color:#705629}
+.tools .presets[aria-pressed=true]{background:var(--accent-muted)}
 .fields{flex-wrap:wrap}
 .timeField{min-width:90px;flex:1;display:grid;gap:5px;font-size:11px;color:var(--muted)}
 .settings input:not([type="range"]),.settings textarea,.settings select{
@@ -79,7 +83,10 @@
 .transport output span{color:var(--muted)}
 .transport button{padding:4px 8px;line-height:20px;min-width:30px}
 .transport button:first-child,.transport button:nth-child(3){font-size:20px}
-.tools{border-top:1px solid var(--border);gap:5px;padding:7px 12px}
+.tools{border-top:1px solid var(--border);gap:5px;padding:7px 12px;overflow-x:auto;scrollbar-width:thin}
+.feedback{position:fixed;top:15%;left:50%;transform:translateX(-50%);z-index:20;pointer-events:none;
+  border:1px solid #ffffff35;background:#18181bed;color:#fafafa;box-shadow:0 3px 20px #0005;
+  border-radius:8px;padding:7px 12px;font-size:12px;white-space:nowrap}
 .tools button{padding:5px 10px}
 .tools button:nth-child(-n+2){font-size:19px}
 .tools .reset{margin-left:auto;background:none;color:var(--muted)}

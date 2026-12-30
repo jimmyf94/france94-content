@@ -10,8 +10,17 @@ const assetId = z.string().uuid();
 const name = z.string().max(512);
 const volume = z.number().min(0).max(1);
 const color = z.string().regex(/^#[a-fA-F0-9]{6}$/);
+const gradient = z.object({
+  from: color, to: color, fromOpacity: z.number().min(0).max(1), toOpacity: z.number().min(0).max(1),
+  direction: z.enum(['up','down','left','right']), extent: z.number().int().min(1).max(100),
+}).strict();
 const overlay = z.object({
-  id, kind: z.enum(['graphic', 'text']), assetId: assetId.optional(),
+  id, kind: z.enum(['graphic', 'text', 'gradient']), assetId: assetId.optional(),
+  gradient: gradient.optional(), boxWidth: z.number().int().min(200).max(1000).optional(), wrap: z.boolean().optional(),
+  imageBox: z.object({
+    width:z.number().int().min(50).max(1080), x:z.number().int().min(0).max(1080),
+    y:z.number().int().min(0).max(1920), opacity:z.number().min(0).max(1),
+  }).strict().optional(),
   enterFrames: z.number().int().min(0).max(5).optional(),
   text: z.string().max(400), start: frame, end: frame,
   color, size: z.number().int().min(24).max(180),
@@ -39,6 +48,7 @@ const spec = z.object({
 }).strict();
 export type TimelineClip = z.infer<typeof clip>;
 export type TimelineOverlay = z.infer<typeof overlay>;
+export const timelineOverlaySchema = overlay;
 export type TimelineAudio = z.infer<typeof audio>;
 export type ReelTimeline = z.infer<typeof spec>;
 export const clipFrames = (c: TimelineClip) => c.outFrame - c.inFrame;
@@ -48,6 +58,15 @@ export const timelineAssetIds = (t: ReelTimeline) => [...new Set([
   ...(t.layers ?? []).flatMap(o => o.assetId ? [o.assetId] : []),
   ...t.audio.map(a => a.assetId),
 ])];
+export function validateOverlay(o: TimelineOverlay, limit: number) {
+  if (o.start >= o.end || o.end > limit) throw new Error('Title or layer outside its shot or the Reel.');
+  if ((o.kind === 'graphic') !== !!o.assetId) throw new Error('Invalid graphic source.');
+  if ((o.kind === 'gradient') !== !!o.gradient) throw new Error('Invalid gradient settings.');
+  if (o.imageBox && o.kind !== 'graphic') throw new Error('Only graphics can have an image box.');
+  if (o.kind === 'text' && (!o.text.trim() || o.text.includes('\0') || o.text.split('\n').length > 8)) {
+    throw new Error('Enter between 1 and 8 lines of text.');
+  }
+}
 export function parseTimeline(input: unknown): ReelTimeline {
   const result = spec.safeParse(input);
   if (!result.success) {
@@ -64,11 +83,7 @@ export function parseTimeline(input: unknown): ReelTimeline {
   if (n > MAX_TIMELINE_FRAMES) throw new Error('Keep your Reel under 2 minutes.');
   const checkOverlay = (o: TimelineOverlay, limit: number) => {
     checkId(o.id);
-    if (o.start >= o.end || o.end > limit) throw new Error('Title outside its shot or the Reel.');
-    if ((o.kind === 'graphic') !== !!o.assetId) throw new Error('Invalid graphic source.');
-    if (o.kind === 'text' && (!o.text.trim() || o.text.includes('\0') || o.text.split('\n').length > 8)) {
-      throw new Error('Enter between 1 and 8 lines of text.');
-    }
+    validateOverlay(o, limit);
   };
   for (const o of t.layers ?? []) checkOverlay(o, n);
   let start = 0;
@@ -78,7 +93,7 @@ export function parseTimeline(input: unknown): ReelTimeline {
     for (const o of c.overlays) checkOverlay(o, clipFrames(c));
     const end = start + clipFrames(c);
     const crossing = t.layers?.filter(o => o.start < end && o.end > start).length ?? 0;
-    if (crossing + c.overlays.length > 48) throw new Error('Keep each shot to 48 title segments or fewer.');
+    if (crossing + c.overlays.length > 48) throw new Error('Keep each shot to 48 layers or fewer.');
     start = end;
   }
   for (const a of t.audio) {
@@ -183,11 +198,11 @@ function advanceEntrance(o: TimelineOverlay, frames: number): TimelineOverlay {
 // selection in storage. Never restart its entrance animation at a cut.
 export function projectTimelineLayers(t: ReelTimeline): ReelTimeline {
   const {layers, ...rest} = t;
-  if (!layers?.length) return rest;
+  if (!layers?.length && !t.clips.some(c=>c.overlays.some(o=>o.kind==='gradient'))) return rest;
   let start = 0;
   const clips = t.clips.map(clip => {
     const end = start + clipFrames(clip);
-    const extra = layers.flatMap(o => {
+    const extra = (layers ?? []).flatMap(o => {
       if (o.start >= end || o.end <= start) return [];
       return [{
         ...advanceEntrance(o, Math.max(0, start - o.start)),
@@ -195,7 +210,13 @@ export function projectTimelineLayers(t: ReelTimeline): ReelTimeline {
       }];
     });
     start = end;
-    return extra.length ? { ...clip, overlays: clip.overlays.concat(extra) } : clip;
+    // Gradients shade footage, never captions or logos. Preserve the order
+    // within each group even if a layer moves between shots.
+    const overlays = clip.overlays.concat(extra);
+    if (overlays.some(o=>o.kind==='gradient')) {
+      return { ...clip, overlays: [...overlays.filter(o=>o.kind==='gradient'),...overlays.filter(o=>o.kind!=='gradient')] };
+    }
+    return extra.length ? { ...clip, overlays } : clip;
   });
   return { ...rest, clips };
 }

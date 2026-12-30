@@ -1,8 +1,9 @@
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { parseFont, resolveFont } from './reel-fonts.js';
 import type { TimelineOverlay } from './reel-timeline.js';
+import { wrapCaption } from './reel-wrap.js';
 
-export type CaptionImage = { png: Uint8Array; top: number; height: number };
+export type CaptionImage = { png: Uint8Array; top: number; height: number; boxTop?: number; boxHeight?: number };
 let ready: Promise<void> | undefined;
 
 // The preview worker and the video worker run the same WASM build. Only paths
@@ -16,28 +17,61 @@ export async function renderCaption(
   const tracking = cue.letterSpacing ?? 0;
   const options = { letterSpacing: tracking / cue.size / squeeze,
     features: { liga: tracking === 0, rlig: true } };
-  const rows = cue.text.normalize('NFC').replace(/[\t\u00a0\u202f]/g, ' ').split('\n');
-  for (const row of rows) {
+  const text = cue.text.normalize('NFC').replace(/\r\n?/g, '\n').replace(/\t/g, ' ');
+  const manual = text.replace(/[\u00a0\u202f]/g,' ').split('\n');
+  for (const row of manual) {
     for (const c of row) {
       if (c !== ' ' && !font.charToGlyphIndex(c)) {
         throw new Error('The selected font has no “' + c + '” character. Try a different font.');
       }
     }
   }
-  const advances = rows.map(row => row ? font.getAdvanceWidth(row,cue.size,options) * squeeze - tracking : 0);
-  const extra = (slant ? 0.22 * cue.size : 0) + (bold ? 0.04 * cue.size : 0);
-  const widest = Math.max(1,...advances) + extra;
-  const fit = Math.min(1,920/widest);
-  const size = cue.size * fit;
-  const step = size * (cue.lineHeight ?? 1.16);
-  const boxWidth = widest * fit + 52;
-  const boxHeight = Math.max(size,step) + (rows.length-1) * step + 28;
+  // Measure exactly the same glyph runs as getPath, including kerning and
+  // tracking. Cache the unscaled widths across vertical fitting passes.
+  const widths = new Map<string,number>([['',0]]);
+  const advance = (row: string) => {
+    let value = widths.get(row);
+    if (value === undefined) {
+      value = font.getAdvanceWidth(row,cue.size,options) * squeeze - tracking;
+      widths.set(row,value);
+    }
+    return value;
+  };
   const outline = cue.outline ? cue.outlineWidth ?? 4 : 0;
+  const limit = (cue.boxWidth ?? 920) - (cue.wrap === false ? 0 : outline * 2);
+  const extra = (slant ? 0.22 * cue.size : 0) + (bold ? 0.04 * cue.size : 0);
+  function layout(scale: number) {
+    const rows = cue.wrap === false ? manual : wrapCaption(text,limit/scale-extra,advance);
+    const advances = rows.map(advance);
+    const widest = Math.max(1,...advances) + extra;
+    const fit = Math.min(scale,limit/widest);
+    const size = cue.size * fit;
+    const step = size * (cue.lineHeight ?? 1.16);
+    const span = (rows.length-1) * step;
+    const boxHeight = Math.max(size,step) + span + 28;
+    const margin = Math.ceil(Math.max(boxHeight/2, span/2 + size * 0.9 + outline) + 12);
+    return { rows, advances, widest, fit, size, step, boxHeight, margin };
+  }
+  // Preserve the chosen size unless wrapping creates more lines than fit
+  // in the entire frame. Reflow as the type gets smaller to avoid tiny text.
+  let result = layout(1);
+  if (result.margin > 960) {
+    let lo = 0, hi = 1;
+    for (let i=0; i<10; i++) {
+      const mid = (lo+hi)/2;
+      const trial = layout(mid);
+      if (trial.margin > 960) hi=mid;
+      else { lo=mid; result=trial; }
+    }
+  }
+  const { rows, advances, widest, fit, size, step, boxHeight, margin } = result;
+  const boxWidth = widest * fit + 52;
   const embolden = bold ? size * 0.034 : 0;
   const half = Math.max(boxHeight/2, step*(rows.length-1)/2+size*1.35) + outline + 24;
-  const top = Math.max(0, Math.floor((cue.y-half)/2)*2);
-  const height = Math.min(1920, Math.ceil((cue.y+half)/2)*2) - top;
-  const centre = cue.y - top;
+  const y = Math.max(margin, Math.min(1920-margin,cue.y));
+  const top = Math.max(0, Math.floor((y-half)/2)*2);
+  const height = Math.min(1920, Math.ceil((y+half)/2)*2) - top;
+  const centre = y - top;
   const paths = rows.map((row,i) => {
     if (!row) return '';
     const x = -advances[i]! * fit / (2*squeeze);
@@ -65,7 +99,7 @@ export async function renderCaption(
   const source = new Resvg(svg);
   try {
     const rendered = source.render();
-    try { return { png: rendered.asPng(), top, height }; }
+    try { return { png: rendered.asPng(), top, height, boxTop:y-boxHeight/2, boxHeight }; }
     finally { rendered.free(); }
   } finally { source.free(); }
 }

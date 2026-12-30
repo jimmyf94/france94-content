@@ -4,6 +4,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { clipAt, clipFrames, timelineFrames, TIMELINE_FPS as FPS, type ReelTimeline, type TimelineOverlay } from '@fr94/reel-timeline';
 import css from './TimelineEditor.module.css';
 import { useCaptionImages } from './useCaptionImages';
+import { GradientPreview } from './TimelineGradient';
+import { TimelineTextBox, type ResizeBox } from './TimelineTextBox';
 
 export const previewUrl = (id: string) => '/api/content-assets/' + encodeURIComponent(id) + '/preview';
 
@@ -64,9 +66,10 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady }: {
     <video {...attrs} playsInline muted={volume===0} style={{visibility:active?'visible':'hidden'}} />;
 }
 
-export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, onError, muted }: {
+export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, onError, muted, selectedId, onBoxResize }: {
   timeline: ReelTimeline; frame: number; playing: boolean; onFrame: (frame:number)=>void;
   onPause:()=>void; onError:(message:string)=>void; muted:boolean;
+  selectedId:string; onBoxResize:ResizeBox;
 }) {
   const { item, index, local } = clipAt(timeline, frame);
   const [ready,setReady] = useState(false);
@@ -74,6 +77,7 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
   now.current = frame;
   const length = timelineFrames(timeline);
   const captions = useCaptionImages(timeline,frame,onError);
+  const selected = !playing && item.overlays.find(o=>o.id===selectedId && o.kind==='text' && local>=o.start && local<o.end);
   const buffering = item.kind === 'video' && !ready;
   const blocked = buffering || captions.pending;
   useEffect(() => {
@@ -102,15 +106,21 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
         volume={muted?0:a.volume} onError={onError} />)}
     {timeline.clips.slice(index,index+2).flatMap((clip,i)=>clip.overlays.map(o=>{
       const visible = i===0 && local>=o.start && local<o.end;
+      if (o.kind==='gradient') return <GradientPreview key={clip.id+':'+o.id} cue={o} visible={visible}/>;
       const offset = Math.max(0, (o.enterFrames ?? 0) - (local-o.start)) * 4.73;
       if (o.kind==='graphic' && o.assetId) {
+        const box=o.imageBox;
         return <img key={clip.id+':'+o.id} style={{visibility:visible?'visible':'hidden',
-          transform:visible && offset ? 'translateY('+offset/19.2+'%)' : undefined}} src={previewUrl(o.assetId)} alt=""
+          ...(box ? {inset:'auto',left:box.x/10.8+'%',top:box.y/19.2+'%',width:box.width/10.8+'%',
+            height:'100%',maxWidth:'none',opacity:box.opacity,objectFit:'contain',transform:'translate(-50%, -50%)'}
+            : {objectFit:'fill',transform:visible && offset ? 'translateY('+offset/19.2+'%)' : undefined})}} src={previewUrl(o.assetId)} alt=""
             onError={()=>{ if(!i) onError('A graphic could not load. Check your connection.'); }}/>;
       }
       return <Title key={clip.id+':'+o.id} cue={o} visible={visible} image={captions.get(o)}
         editing={!playing&&!captions.error}/>;
     }))}
+    {selected && !captions.error && <TimelineTextBox key={selected.id} width={selected.boxWidth??920}
+      image={captions.get(selected)} onResize={onBoxResize}/>}
     {buffering && <span className={css.buffer}>Loading footage…</span>}
     {!buffering && captions.pending && <span className={css.fontStatus} role="status">
       {captions.error || 'Drawing title…'}</span>}

@@ -1,0 +1,30 @@
+.box {
+  position: absolute;
+  pointer-events: none;
+  border: 1px dashed #ffffffab;
+  box-shadow: 0 0 0 1px #0003;
+}
+.handle {
+  position: absolute;
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  top: 50%;
+  width: 30px;
+  height: max(42px, 60%);
+  transform: translate(-50%, -50%);
+  touch-action: none;
+  user-select: none;
+  cursor: ew-resize;
+}
+.handle[data-side="-1"] { left: 0; }
+.handle[data-side="1"] { left: 100%; }
+.handle::after {
+  content: '';
+  width: 6px;
+  height: 24px;
+  border-radius: 6px;
+  background: white;
+  box-shadow: 0 0 0 1px #0005, 0 2px 6px #0005;
+}
+.handle:is(:hover, :focus-visible, :active)::after { background: var(--accent); }

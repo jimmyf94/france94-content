@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_GRADIENT } from './reel-gradient.js';
 import { canSplitSelection, clipAt, clipFrames, editTimelineLayer, getTimelineLayers, layerDeltaLimits,
   parseTimeline, projectTimelineLayers, removeTimelineLayer, replaceShot, setClips, splitSelection,
   splitTimeline, timelineAssetIds, timelineFrames, trimTimeline, type ReelTimeline } from './reel-timeline.js';
@@ -118,16 +119,63 @@ test('splitting footage alone leaves unselected titles editable as single blocks
 
 test('text style survives a split, invalid paint, font and timing data are rejected', () => {
   const cue = {id:'title',kind:'text' as const,start:23,end:110,text:'Dénia',color:'#ffffff',y:980,
-    size:85,font:'poppins',weight:600,italic:true,letterSpacing:1.5,lineHeight:1.2,
+    size:85,font:'poppins',weight:600,italic:true,letterSpacing:1.5,lineHeight:1.2,wrap:true,boxWidth:760,
     background:'#cc0011',backgroundOpacity:0.6,outline:'#202020',outlineWidth:5};
   const t = parseTimeline({...draft(),layers:[cue]});
   const split = parseTimeline(splitSelection(t,'title',55,()=> 'tail').timeline);
   assert.deepEqual(split.layers,[{...cue,end:55},{...cue,id:'tail',start:55}]);
   for(const patch of [{id:'art'},{end:121},{font:'invalid'},{background:'url(x)'},{outline:'#fff'},
+    {wrap:'true'},{boxWidth:199},{boxWidth:1001},{boxWidth:450.5},
     {outlineWidth:17},{backgroundOpacity:1.2},{weight:550},{italic:'true'},{lineHeight:0.3},{letterSpacing:34},
     {font:'custom-../invalid'},{font:'https://example.invalid/font.woff'}]) {
     assert.throws(()=>parseTimeline({...t,layers:[{...cue,...patch}]}));
   }
+});
+
+test('only gradients have colour stops and only image graphics can have an image box', () => {
+  const t = draft();
+  const shade = {id:'shade',kind:'gradient',start:0,end:90,text:'',color:'#ffffff',y:0,size:70};
+  const imageBox = {width:380,x:540,y:1620,opacity:0.72};
+  const logo = {...t.clips[0]!.overlays[0]!,id:'logo',imageBox};
+  const withLayer = (layer:unknown) => parseTimeline({...t,layers:[layer]});
+  assert.deepEqual(withLayer(logo).layers,[logo]);
+  assert.throws(()=>withLayer(shade),/gradient/);
+  assert.throws(()=>withLayer({...shade,gradient:DEFAULT_GRADIENT,assetId:logo.assetId}),/graphic source/);
+  assert.throws(()=>withLayer({...shade,gradient:DEFAULT_GRADIENT,imageBox}),/image box/);
+  assert.throws(()=>withLayer({...logo,gradient:DEFAULT_GRADIENT}),/gradient/);
+  for (const patch of [{direction:'diagonal'},{extent:0},{extent:101},{extent:30.5},{from:'#fff'},
+    {to:'url(x)'},{fromOpacity:1.1},{toOpacity:-0.1},{unknown:true}]) {
+    assert.throws(()=>withLayer({...shade,gradient:{...DEFAULT_GRADIENT,...patch}}),/gradient/);
+  }
+  for (const patch of [{width:49},{width:1081},{x:-1},{x:1081},{y:1921},{y:0.1},{opacity:2},{url:'x'}]) {
+    assert.throws(()=>withLayer({...logo,imageBox:{...imageBox,...patch}}),/imageBox/);
+  }
+});
+
+test('projection shades footage behind captions and logos across cuts without reordering the draft', () => {
+  const t = draft();
+  const sources = timelineAssetIds(t);
+  const shade = {id:'local',kind:'gradient' as const,gradient:DEFAULT_GRADIENT,
+    start:0,end:90,text:'',color:'#ffffff',y:0,size:70};
+  t.clips[0]!.overlays.push(shade);
+  const attached = projectTimelineLayers(parseTimeline(t));
+  assert.deepEqual(attached.clips[0]!.overlays.map(o=>o.id),['local','art','detail']);
+  t.layers = [
+    {id:'title',kind:'text',text:'Dénia',start:65,end:105,color:'#ffffff',y:400,size:60,wrap:true,boxWidth:810},
+    {...shade,id:'fade',start:76,end:110},
+    {...t.clips[0]!.overlays[0]!,id:'logo',start:70,end:115,imageBox:{width:275,x:210,y:130,opacity:0.65}},
+    {...shade,id:'tint',start:70,end:90,gradient:{...DEFAULT_GRADIENT,direction:'left'}},
+  ];
+  const draftBefore = structuredClone(t);
+  const view = projectTimelineLayers(t);
+  assert.deepEqual(view.clips.map(c=>c.overlays.map(o=>o.id)),[
+    ['local','fade','tint','art','detail','title','logo'], ['fade','title','logo'],
+  ]);
+  assert.deepEqual(view.clips[1]!.overlays,[
+    {...t.layers[1],start:0,end:20},{...t.layers[0],start:0,end:15},{...t.layers[2],start:0,end:25},
+  ]);
+  assert.deepEqual(timelineAssetIds(view),sources);
+  assert.deepEqual(t,draftBefore);
 });
 
 test('a swap retains layer IDs, edit length and volume unless the replacement runs short', () => {

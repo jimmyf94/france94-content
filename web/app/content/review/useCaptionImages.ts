@@ -3,11 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clipAt, clipFrames, type ReelTimeline, type TimelineOverlay } from '@fr94/reel-timeline';
 
-type Image = { url: string; top: number; height: number };
-type Result = { key: string; image?: Blob; top: number; height: number; error?: string };
+type Bounds = { top: number; height: number; boxTop?: number; boxHeight?: number };
+type Image = Bounds & { url: string };
+type Result = Bounds & { key: string; image?: Blob; error?: string };
 type Task = { key: string; cue: TimelineOverlay };
 const label = (o: TimelineOverlay) => JSON.stringify([o.text,o.font,o.weight,o.italic,o.lineHeight,o.letterSpacing,
-  o.color,o.size,o.y,o.background,o.backgroundOpacity,o.outline,o.outlineWidth]);
+  o.color,o.size,o.y,o.background,o.backgroundOpacity,o.outline,o.outlineWidth,o.boxWidth,o.wrap]);
 
 // Render only the visible and upcoming titles. A single worker pulls the newest
 // requested style after each result, so dragging a slider never queues old edits.
@@ -27,13 +28,13 @@ class TitleCache {
       this.update();
     };
     this.worker.onmessage = (e: MessageEvent<Result>) => {
-      const {key,image,top,height,error} = e.data;
+      const {key,image,top,height,boxTop,boxHeight,error} = e.data;
       if (this.closed) return;
       this.running = '';
       if (error || !image) this.errors.set(key,error || 'Could not preview this title.');
       else {
         const url = URL.createObjectURL(image);
-        this.images.set(key,{url,top,height});
+        this.images.set(key,{url,top,height,boxTop,boxHeight});
       }
       this.update();
       this.process();

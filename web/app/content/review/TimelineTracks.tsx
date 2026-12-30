@@ -15,6 +15,8 @@ type Props = {
   timeline: ReelTimeline;
   frame: number;
   selectedId: string;
+  choosing?: string[];
+  onToggleLayer: (id:string)=>void;
   onSeek: (frame: number) => void;
   onSelect: (id: string) => void;
   onTrim: (id: string, edge: Edge, deltaFrames: number) => void;
@@ -51,8 +53,8 @@ function lanes(blocks: Block[]) {
 
 function arrange(timeline: ReelTimeline) {
   let end = 0;
-  const titles = getTimelineLayers(timeline).map(({ id, start, end, text, kind }) => ({
-    id, start, end, label: text.trim() || (kind === 'graphic' ? 'Graphic' : 'Text'),
+  const layers = getTimelineLayers(timeline).map(({ id, start, end, text, kind }) => ({
+    id, start, end, kind, label: text.trim() || (kind === 'graphic' ? 'Graphic' : 'Text'),
   }));
   const shots = timeline.clips.map((clip, index) => {
     const start = end;
@@ -60,19 +62,21 @@ function arrange(timeline: ReelTimeline) {
     return { clip, index, start, end };
   });
   return {
-    shots, titles: lanes(titles),
+    shots, titles: lanes(layers.filter(o => o.kind !== 'gradient')),
+    gradients: lanes(layers.filter(o => o.kind === 'gradient')),
     audio: lanes(timeline.audio.map(a => ({ ...a, label: a.name + (a.volume === 0 ? ' · muted' : '') }))),
   };
 }
 
-function TrackIcon({ type }: { type: 'video' | 'titles' | 'audio' }) {
+function TrackIcon({ type }: { type: 'video' | 'titles' | 'gradients' | 'audio' }) {
   const d = {
     video: 'M3 5h12v14H3z M15 10l6-4v12l-6-4',
     titles: 'M5 8V5h14v3 M12 5v14 M9 19h6',
+    gradients: 'M4 20h16 M4 16h16 M4 12h16 M4 8h3 M10 8h4 M17 8h3 M4 4h.1 M12 4h.1 M20 4h.1',
     audio: 'M3 10v4 M7.5 6v12 M12 3v18 M16.5 7v10 M21 10v4',
   }[type];
   return (
-    <span className={styles.rail} title={type === 'titles' ? 'Titles and graphics' : type === 'audio' ? 'Audio' : 'Footage'}>
+    <span className={styles.rail} title={{titles:'Titles and graphics',gradients:'Gradients',audio:'Audio',video:'Footage'}[type]}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
     </span>
@@ -81,7 +85,7 @@ function TrackIcon({ type }: { type: 'video' | 'titles' | 'audio' }) {
 
 export function TimelineTracks({
   timeline, frame, selectedId, onSeek, onSelect, onTrim, onMove,
-  onLayerEdit, onLayerPreview, onLayerCancel, posterUrl,
+  onLayerEdit, onLayerPreview, onLayerCancel, posterUrl, choosing, onToggleLayer,
 }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
@@ -95,7 +99,7 @@ export function TimelineTracks({
     gesture.current = next;
     drawGesture(next);
   }
-  const { shots, titles, audio } = useMemo(() => arrange(timeline), [timeline]);
+  const { shots, titles, gradients, audio } = useMemo(() => arrange(timeline), [timeline]);
   const total = timelineFrames(timeline);
   const pixels = (Math.max(1, width - rail - 10) / total) * zoom;
   const tick = [1, 3, 6, 15, 30, 60, 90, 150, 300, 600, 900, 1800, 3600]
@@ -108,7 +112,7 @@ export function TimelineTracks({
     end: drag.block.end + (drag.action === 'in' ? 0 : drag.delta),
     verb: drag.action === 'move' ? 'Move' : 'Trim ' + drag.action,
   } : null;
-  const selectedBlock = [...titles, ...audio].flat().find(b => b.id === selectedId);
+  const selectedBlock = [...titles, ...gradients, ...audio].flat().find(b => b.id === selectedId);
   const playX = clamp(frame, 0, total) * pixels;
 
   useEffect(() => {
@@ -276,7 +280,8 @@ export function TimelineTracks({
 
   function blockItem(block: Block) {
     const { id, label } = block;
-    const selected = id === selectedId;
+    const picking = choosing && !timeline.audio.some(a=>a.id===id);
+    const selected = picking ? choosing.includes(id) : id === selectedId;
     const active = id === layer?.id;
     const { start, end } = active ? layer : block;
     const width = Math.max(2, (end - start) * pixels - 2);
@@ -286,16 +291,18 @@ export function TimelineTracks({
         {active && <span className={styles.ghost} aria-hidden="true"
           style={{ left: (block.start - start) * pixels, width: Math.max(2, (block.end - block.start) * pixels - 2) }} />}
         <button type="button" className={styles.block} aria-pressed={selected}
-          title={label + ' · ' + seconds(start) + ' – ' + seconds(end) + ' · Drag to move or use Option + arrow keys'}
-          onPointerDown={e => begin(e, {
+          title={label + ' · ' + seconds(start) + ' – ' + seconds(end) +
+            (picking ? ' · Click to include or remove' : ' · Drag to move or use Option + arrow keys')}
+          onPointerDown={e => !picking && begin(e, {
             kind: 'layer', action: 'move', block, ...layerDeltaLimits(timeline, id, 'move'),
           })}
           onClick={e => {
+            if (picking) { onToggleLayer(id); return; }
             if (e.detail) return;
             onSeek(frame >= start && frame < end ? frame : start);
             onSelect(id);
           }}
-          onKeyDown={e => keyboard(e, d => {
+          onKeyDown={e => !picking && keyboard(e, d => {
             if (e.altKey) {
               const { min, max } = layerDeltaLimits(timeline, id, 'move');
               const change = clamp(d, min, max);
@@ -305,13 +312,13 @@ export function TimelineTracks({
               onSelect(id);
             }
           })}>{label}</button>
-        {selected && layerHandle(block, 'in', start)}
-        {selected && layerHandle(block, 'out', end)}
+        {selected && !picking && layerHandle(block, 'in', start)}
+        {selected && !picking && layerHandle(block, 'out', end)}
       </div>
     );
   }
 
-  function blocks(type: 'titles' | 'audio', rows: Block[][]) {
+  function blocks(type: 'titles' | 'gradients' | 'audio', rows: Block[][]) {
     return (
       <div className={styles.row} data-track={type}>
         <TrackIcon type={type} />
@@ -330,7 +337,8 @@ export function TimelineTracks({
     <section className={styles.tracks} aria-label="Timeline">
       <div className={styles.tools}>
         <span aria-live="polite">
-          {layer ? layer.verb + ' · ' + seconds(layer.start) + ' – ' + seconds(layer.end) +
+          {choosing ? choosing.length+' selected · Click layers to add or remove' :
+            layer ? layer.verb + ' · ' + seconds(layer.start) + ' – ' + seconds(layer.end) +
             ' · ' + seconds(layer.end - layer.start)
             : trimming ? 'Trim ' + trimming.edge + ' · ' +
             seconds(clipFrames(trimming.shot.clip) + (trimming.edge === 'in' ? -1 : 1) * trimming.delta)
@@ -399,6 +407,7 @@ export function TimelineTracks({
             </div>
           </div>
           {blocks('titles', titles)}
+          {gradients[0].length > 0 && blocks('gradients', gradients)}
           {blocks('audio', audio)}
           <div className={styles.cursor} style={{ left: rail + playX }} aria-hidden="true" />
         </div>

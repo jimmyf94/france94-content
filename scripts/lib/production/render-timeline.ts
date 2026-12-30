@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { renderCaption } from '../reel-caption.js';
+import { gradientStrip } from '../reel-gradient.js';
 import { fontUrl, isCustomFont } from '../reel-font-catalog.js';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -25,12 +26,37 @@ const height = 1920;
 const seconds = (frames: number) => (frames / fps).toFixed(8);
 const wasm = () => readFile(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'));
 
-function captionWriter(input: TimelineInput, dir: string) {
+async function positionedImage(file: string, box: NonNullable<TimelineOverlay['imageBox']>) {
+  // Match object-fit:contain in a centred, box.width × 1920 preview area.
+  // Expand to the full frame only after resizing and clipping the image.
+  const { data, info } = await sharp(file).autoOrient().resize(box.width, height, { fit: 'inside' })
+    .toColourspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  // Keep the last pixel when a very thin image straddles the frame edge.
+  const x = Math.min(width - 1, Math.round(box.x - info.width / 2));
+  const y = Math.min(height - 1, Math.round(box.y - info.height / 2));
+  const left = Math.max(0, x), top = Math.max(0, y);
+  const right = Math.min(width, x + info.width), bottom = Math.min(height, y + info.height);
+  return sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } })
+    .extract({ left: left - x, top: top - y, width: right - left, height: bottom - top })
+    .linear([1, 1, 1, box.opacity], [0, 0, 0, 0])
+    .extend({ left, top, right: width - right, bottom: height - bottom, background: '#00000000' })
+    .png().toBuffer();
+}
+
+function layerWriter(input: TimelineInput, dir: string, source: Sources) {
   const fonts = new Map<string, Buffer>();
   const images = new Map<string, { file: string; top: number }>();
-  return async (cue: TimelineOverlay) => {
-    const cached = images.get(cue.id);
-    if (cached) return cached;
+  async function rasterize(cue: TimelineOverlay) {
+    if (cue.kind === 'gradient') {
+      const strip = gradientStrip(cue.gradient);
+      const png = await sharp(Buffer.from(strip.pixels), { raw: {
+        width: strip.width, height: strip.height, channels: 4,
+      } }).resize(width, height, { fit: 'fill', kernel: 'nearest' }).png().toBuffer();
+      return { png, top: 0 };
+    }
+    if (cue.kind === 'graphic' && cue.assetId && cue.imageBox) {
+      return { png: await positionedImage(source(cue.assetId).original!, cue.imageBox), top: 0 };
+    }
     const id = cue.font ?? 'sans';
     const url = fontUrl(id,cue.weight,cue.italic);
     let bytes = fonts.get(url);
@@ -43,15 +69,23 @@ function captionWriter(input: TimelineInput, dir: string) {
       }
       fonts.set(url, bytes);
     }
-    const { png, top } = await renderCaption(cue,bytes,wasm);
-    const file = path.join(dir,'title-' + images.size + '.png');
+    return renderCaption(cue,bytes,wasm);
+  }
+  return async (cue: TimelineOverlay) => {
+    if (cue.kind === 'graphic' && cue.assetId && !cue.imageBox) {
+      return { file: source(cue.assetId).graphic!, top: 0 };
+    }
+    const cached = images.get(cue.id);
+    if (cached) return cached;
+    const { png, top } = await rasterize(cue);
+    const file = path.join(dir,'layer-' + images.size + '.png');
     await writeFile(file,png);
     images.set(cue.id, {file, top});
     return {file, top};
   };
 }
 
-type Source = { path: string; probe?: Awaited<ReturnType<typeof probeVideo>> };
+type Source = { path: string; graphic?: string; original?: string; probe?: Awaited<ReturnType<typeof probeVideo>> };
 type TimelineInput = {
   timeline: ReelTimeline;
   loadAsset: (assetId: string) => Promise<Buffer>;
@@ -63,7 +97,9 @@ async function readSources(input: TimelineInput, dir: string) {
   const { timeline } = input;
   const ids = timelineAssetIds(timeline);
   const stills = new Set(timeline.clips.filter(c => c.kind === 'image').map(c => c.assetId));
-  const graphics = new Set(timeline.clips.flatMap(c => c.overlays.map(o => o.assetId).filter(Boolean)));
+  const overlays = timeline.clips.flatMap(c => c.overlays);
+  const graphics = new Set(overlays.filter(o => !o.imageBox).map(o => o.assetId));
+  const positioned = new Set(overlays.filter(o => o.imageBox).map(o => o.assetId));
   const sources = new Map<string, Source>();
   // Only keep one Drive response in memory at a time. Repeated/split shots
   // share their source on disk but seek and trim independently.
@@ -71,12 +107,22 @@ async function readSources(input: TimelineInput, dir: string) {
     await input.onProgress?.(progressForDownload(i + 1, ids.length));
     const data = await input.loadAsset(id);
     const base = path.join(dir, 'asset-' + i);
-    if (stills.has(id) || graphics.has(id)) {
-      const file = base + '.png';
-      await sharp(data).autoOrient().resize(width, height, {
-        fit: graphics.has(id) ? 'fill' : 'cover',
-      }).png().toFile(file);
-      sources.set(id, { path: file });
+    if (stills.has(id) || graphics.has(id) || positioned.has(id)) {
+      // One photo may be used simultaneously as full-screen footage, a
+      // legacy full-frame graphic and a separately positioned image.
+      const image: Source = { path: base + '.png' };
+      if (stills.has(id)) {
+        await sharp(data).autoOrient().resize(width, height, { fit: 'cover' }).png().toFile(image.path);
+      }
+      if (graphics.has(id)) {
+        image.graphic = base + '-graphic.png';
+        await sharp(data).autoOrient().resize(width, height, { fit: 'fill' }).png().toFile(image.graphic);
+      }
+      if (positioned.has(id)) {
+        image.original = base + '-original';
+        await writeFile(image.original, data);
+      }
+      sources.set(id, image);
     } else {
       await writeFile(base, data);
       sources.set(id, { path: base, probe: await probeVideo(base) });
@@ -95,7 +141,7 @@ const ff = (bin: string, dir: string, args: string[]) => run(bin, [
 ], { cwd: dir, timeout: 240_000 });
 
 async function shot(
-  bin: string, dir: string, source: Sources, clip: TimelineClip, index: number, title: ReturnType<typeof captionWriter>,
+  bin: string, dir: string, source: Sources, clip: TimelineClip, index: number, layer: ReturnType<typeof layerWriter>,
 ): Promise<string> {
   const input = source(clip.assetId);
   const frames = clip.outFrame - clip.inFrame;
@@ -125,17 +171,12 @@ async function shot(
       "crop='min(iw,ih*9/16/sar)':'min(ih,iw*sar*16/9)'," + scale + ',setsar=1,format=yuv420p[v0]',
   ];
   for (const [j, cue] of clip.overlays.entries()) {
-    let file: string, top = 0;
-    if (cue.kind === 'graphic' && cue.assetId) {
-      file = source(cue.assetId).path;
-    } else {
-      ({file,top} = await title(cue));
-    }
+    const { file, top } = await layer(cue);
     args.push('-threads', '1', '-protocol_whitelist', 'file', '-i', file);
-    graph.push('[' + (j + 1) + ':v]format=yuva420p[layer' + j + ']');
+    graph.push('[' + (j + 1) + ':v]scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuva420p[layer' + j + ']');
     // The overlay filter's coordinate counter starts at 1 but enable starts
     // at 0. Use the local timestamp and round to the nearest 4:2:0 pixel pair.
-    const y = cue.kind === 'graphic' && cue.enterFrames
+    const y = cue.kind === 'graphic' && !cue.imageBox && cue.enterFrames
       ? '2*round(4.73*max(0,' + (cue.start + cue.enterFrames) + '-30*t)/2)' : String(top);
     graph.push('[v' + j + '][layer' + j + "]overlay=0:'" + y + "':enable='gte(n," + cue.start +
       ')*lt(n,' + cue.end + ")'[v" + (j + 1) + ']');
@@ -196,9 +237,9 @@ export async function renderTimeline(input: TimelineInput) {
   return withTempDir('fr94-timeline-', async dir => {
     const source = await readSources({ ...input, timeline }, dir);
     const files: string[] = [];
-    const title = captionWriter(input,dir);
+    const layer = layerWriter(input,dir,source);
     for (const [i, clip] of timeline.clips.entries()) {
-      files.push(await shot(bin, dir, source, clip, i, title));
+      files.push(await shot(bin, dir, source, clip, i, layer));
       await input.onProgress?.(progressForEncode(i + 1, timeline.clips.length));
     }
     await input.onProgress?.(progressForStage('concat'));

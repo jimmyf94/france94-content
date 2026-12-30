@@ -212,6 +212,7 @@
   z-index: 3;
 }
 .row[data-track="titles"] { --ink: #d7cdff; --fill: #3a315a; --edge: #665294; }
+.row[data-track="gradients"] { --ink: #cce6ff; --fill: #1d385a; --edge: #426d9d; }
 .row[data-track="audio"] { --ink: #9af4df; --fill: #12443e; --edge: #226e64; }
 .row .rail { color: var(--ink, var(--muted)); }
 .lane { position: relative; height: var(--lane-height); border-radius: 4px; background: var(--surface-2); }

@@ -21,7 +21,7 @@ const other = FONT_CATALOG.filter(f => f.group !== 'France94');
 
 // Font samples load only when scrolled into view. The Reel preview itself uses
 // the shared caption renderer, independent of browser font support.
-function Sample({ id, weight = defaultFontWeight(id), italic = false }: {
+export function FontSample({ id, weight = defaultFontWeight(id), italic = false }: {
   id: string; weight?: number; italic?: boolean;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
@@ -183,7 +183,7 @@ export function TimelineFontPicker({ cue, patch, children }: Props) {
           setQuery(''); setHighlight(''); setOpen(!open); setUploadError('');
         }}>
         <span className={css.name}>{name}</span>
-        <Sample id={id} weight={weight} italic={cue.italic} />
+        <FontSample id={id} weight={weight} italic={cue.italic} />
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
           <path d={open ? 'M4 10l4-4 4 4' : 'M4 6l4 4 4-4'} />
         </svg>
@@ -204,7 +204,7 @@ export function TimelineFontPicker({ cue, patch, children }: Props) {
                   aria-selected={f.id === id} data-active={items[cursor]?.id === f.id} className={css.option}
                   title={f.name} onMouseDown={e => e.preventDefault()} onClick={() => choose(f.id)}>
                   <span className={css.name}>{f.name}</span>
-                  <Sample id={f.id} />
+                  <FontSample id={f.id} />
                   <span className={css.mark} aria-hidden="true">{f.id === id ? '✓' : ''}</span>
                 </button>
               ))}

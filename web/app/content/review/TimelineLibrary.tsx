@@ -7,7 +7,7 @@ import styles from './TimelineLibrary.module.css';
 
 type Props = {
   candidateId: string;
-  mode: 'replace' | 'insert' | 'audio';
+  mode: 'replace' | 'insert' | 'audio' | 'graphic';
   onPick: (source: TimelineSource) => void;
   onClose: () => void;
   offline?: boolean;
@@ -18,7 +18,7 @@ type Kind = TimelineSource['kind'];
 
 const duration = (item: Item) => item.kind === 'image' ? 'Photo' : (item.sourceFrames / TIMELINE_FPS).toFixed(1) + 's';
 const thumbnail = (item: Item) => item.kind === 'video' ? assetVideoPosterUrl(item.assetId) : assetImageStillUrl(item.assetId);
-const label = { replace: 'Replace shot', insert: 'Insert shot', audio: 'Add audio' };
+const label = { replace: 'Replace shot', insert: 'Insert shot', audio: 'Add audio', graphic: 'Add graphic' };
 
 async function request<T>(url: string, init: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -131,7 +131,8 @@ export function TimelineLibrary(props: Props) {
 
 function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
   const audio = mode === 'audio';
-  const [type, setType] = useState<Kind>(audio ? 'audio' : 'video');
+  const graphic = mode === 'graphic';
+  const [type, setType] = useState<Kind>(audio ? 'audio' : graphic ? 'image' : 'video');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Item | null>(null);
   const [busy, setBusy] = useState(false);
@@ -139,12 +140,12 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
   const [revision, setRevision] = useState(0);
   const file = useRef<HTMLInputElement>(null);
   const url = '/api/content-review/candidates/' + encodeURIComponent(candidateId) + '/timeline/assets';
-  const accept = audio ? '.mp3,.m4a,.wav' : '.mp4,.mov,.jpg,.jpeg,.png';
+  const accept = audio ? '.mp3,.m4a,.wav' : graphic ? '.jpg,.jpeg,.png' : '.mp4,.mov,.jpg,.jpeg,.png';
 
   async function upload(f: File) {
     setError('');
     if (!f.size || !accept.split(',').some(ext => f.name.toLowerCase().endsWith(ext))) {
-      setError(audio ? 'Choose an MP3, M4A or WAV file.' : 'Choose an MP4, MOV, JPG or PNG file.');
+      setError(audio ? 'Choose an MP3, M4A or WAV file.' : graphic ? 'Choose a JPG or PNG file.' : 'Choose an MP4, MOV, JPG or PNG file.');
       return;
     }
     if (!offline && f.size > 4 * 1024 * 1024) return setError('Choose audio up to 4 MiB.');
@@ -153,7 +154,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
     body.append('file', f);
     try {
       const { item } = await request<{ item: Item }>(url, { method: 'POST', body });
-      if (!item || (item.kind === 'audio') !== audio) throw new Error('Unsupported asset type.');
+      if (!item || (item.kind === 'audio') !== audio || (graphic && item.kind !== 'image')) throw new Error('Unsupported asset type.');
       setSelected(item);
       setType(item.kind);
       setQuery('');
@@ -174,7 +175,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
         <div className={styles.filters}>
           <input type="search" aria-label="Search media" placeholder={audio ? 'Search audio' : 'Search by name, scene or place'}
             value={query} maxLength={100} onChange={e => setQuery(e.target.value)} />
-          {!audio && <div className={styles.kinds}>
+          {!audio && !graphic && <div className={styles.kinds}>
             {(['video', 'image'] as const).map(kind => <button key={kind} type="button"
               onClick={() => setType(kind)} aria-pressed={type === kind}>{kind === 'video' ? 'Videos' : 'Photos'}</button>)}
           </div>}
@@ -191,7 +192,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
           <button type="button" className={styles.secondary} disabled={busy} onClick={() => file.current?.click()}>
             {busy ? 'Uploading…' : audio ? 'Upload audio' : 'Import from device'}
           </button>
-          <small>{audio ? 'MP3, M4A, WAV' + (offline ? '' : ' · up to 4 MiB') : 'MP4, MOV, JPG, PNG'}</small>
+          <small>{audio ? 'MP3, M4A, WAV' + (offline ? '' : ' · up to 4 MiB') : graphic ? 'JPG, PNG' : 'MP4, MOV, JPG, PNG'}</small>
         </div>}
       </div>
     </section>

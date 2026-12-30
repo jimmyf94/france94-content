@@ -5,6 +5,8 @@ import { execFileSync } from 'node:child_process';
 import ffmpegStatic from 'ffmpeg-static';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { NextRequest } from 'next/server';
+import { copySelection, pasteSelection } from '@fr94/reel-clipboard';
+import { DEFAULT_GRADIENT } from '@fr94/reel-gradient';
 import { splitSelection } from '@fr94/reel-timeline';
 
 import { GET, PATCH } from '../app/api/content-review/candidates/[id]/timeline/route';
@@ -231,6 +233,49 @@ test('saving and reopening a Reel retains the styled title across cuts and both 
   assert.deepEqual(reopened.timeline,cut);
   assert.deepEqual(reopened.timelineOriginal,timeline);
   assert.equal(reopened.timelineRevision,saved.timelineRevision);
+});
+
+test('pasted captions, gradients and logos survive save, reopen and render dispatch', async t => {
+  const png = { ...v, id:randomUUID(), mime_type:'image/png', original_filename:'Logo.png' };
+  const { calls, row, timeline, timelineRevision } = fixture(t,[png]);
+  let edit = splitSelection(timeline,timeline.clips[0].id,90).timeline;
+  const cue = { start:0,end:45,size:72,color:'#ffffee',y:1300 };
+  edit.layers = [
+    { ...cue,id:'caption',kind:'text',text:'La dernière ligne droite avant le départ',wrap:true,boxWidth:670 },
+    { ...cue,id:'logo',kind:'graphic',text:'Logo',assetId:png.id,imageBox:{width:240,x:840,y:185,opacity:0.82} },
+    { ...cue,id:'fade',kind:'gradient',text:'',gradient:{...DEFAULT_GRADIENT,from:'#122041',extent:80} },
+  ];
+  for (const layer of edit.layers) {
+    const copy = copySelection(edit,layer.id);
+    assert.ok(copy);
+    edit = pasteSelection(edit,copy,75,()=>layer.id+'-2').timeline;
+  }
+  const result = await PATCH(request({timeline:edit,timelineRevision}),ctx);
+  assert.equal(result.status,200);
+  const saved = await result.json();
+  Object.assign(row,saved.candidate);
+  const reopened = await (await GET(request(),ctx)).json();
+  assert.deepEqual(reopened.timeline,edit);
+  assert.deepEqual(reopened.timelineOriginal,timeline);
+  assert.equal(reopened.timelineRevision,saved.timelineRevision);
+  const response = await render(request({timelineRevision:saved.timelineRevision},'POST'),ctx);
+  assert.equal((await response.json()).dispatched,true);
+  const queued = calls.find(c=>c.path==='/rest/v1/production_jobs' && c.method==='POST');
+  assert.deepEqual(queued?.body.reel_specification,saved.candidate.reel_instructions);
+});
+
+test('invalid paint, text bounds and non-image logo sources are rejected before writing', async t => {
+  const { calls, timeline, timelineRevision } = fixture(t);
+  const cue = { id:'layer',text:'Titre',start:0,end:120,size:72,color:'#ffffee',y:1300 };
+  for (const patch of [
+    { kind:'gradient',gradient:{...DEFAULT_GRADIENT,fromOpacity:1.2} },
+    { kind:'text',wrap:true,boxWidth:0 },
+    { kind:'graphic',assetId:videoId,imageBox:{width:240,x:540,y:200,opacity:1} },
+  ]) {
+    const edit = {...timeline,layers:[{...cue,...patch}]};
+    assert.equal((await PATCH(request({timeline:edit,timelineRevision}),ctx)).status,422);
+  }
+  assert.ok(calls.every(c=>c.method==='GET'));
 });
 
 test('rendering queues the exact saved cut and refuses stale downloads or output from older workers', async t => {

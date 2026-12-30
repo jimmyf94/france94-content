@@ -6,6 +6,11 @@ import { clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, se
   removeTimelineLayer, splitSelection, timelineFrames, trimTimeline, updateTimelineLayer, type LayerAction,
   type ReelTimeline, type TimelineAudio, type TimelineClip, type TimelineOverlay, type TimelineSource,
 } from '@fr94/reel-timeline';
+import { copySelection, pasteSelection, type TimelineCopy } from '@fr94/reel-clipboard';
+import { applyPreset, type PresetDraft } from '@fr94/reel-presets';
+import { TimelinePresets, type PresetView } from './TimelinePresets';
+import { DEFAULT_GRADIENT } from '@fr94/reel-gradient';
+import { GradientInspector } from './TimelineGradient';
 import { TimelineTracks } from './TimelineTracks';
 import { TimelineLibrary } from './TimelineLibrary';
 import { TimelinePreview } from './TimelinePreview';
@@ -22,7 +27,7 @@ type RenderJob = {
 };
 type Reel = {id:string; title:string|null};
 type Props = {candidateId:string; offline?:boolean; reels?:Reel[]; onExit?:()=>void};
-type Picker = 'replace'|'insert'|'audio';
+type Picker = 'replace'|'insert'|'audio'|'graphic';
 type Edit = {timeline: ReelTimeline; selected: string; frame: number};
 const uid = () => crypto.randomUUID();
 const seconds = (f:number) => (f/30).toFixed(2);
@@ -88,7 +93,16 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const [frame,setFrame]=useState(0);
   const [playing,setPlaying]=useState(false);
   const [muted,setMuted]=useState(false);
-  const [picker,setPicker]=useState<Picker|null>(null);
+  const [picker,setPicker]=useState<Picker|PresetView|null>(null);
+  const [chosen,setChosen]=useState<string[]>([]);
+  const inPresets=picker==='presets'||picker==='style'||picker==='component';
+  const [clipboard,setClipboard]=useState<TimelineCopy|null>(null);
+  const [feedback,setFeedback]=useState<{message:string}|null>(null);
+  useEffect(()=>{
+    if(!feedback)return;
+    const timer=window.setTimeout(()=>setFeedback(null),2200);
+    return ()=>window.clearTimeout(timer);
+  },[feedback]);
   const [busy,setBusy]=useState('');
   const [error,setError]=useState('');
   const [notice,setNotice]=useState('');
@@ -111,6 +125,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const dirty=useMemo(()=>JSON.stringify(t)!==JSON.stringify(saved.timeline),[t,saved.timeline]);
   const canSplit=!drag&&!busy&&canSplitSelection(t,selected,frame);
   const splitTarget=track?'audio':cue?.kind??'shot';
+  const copiedKind=clipboard?.kind==='layer'?clipboard.item.kind:clipboard?.kind;
   const playhead=drag?.frame??frame;
   const playable=job?.status==='produced' && !dirty && !!saved.timelineRevision
     && job.reel_specification?.timelineRevision===saved.timelineRevision;
@@ -130,6 +145,21 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const select=(key:string)=>{setSelected(key);setPicker(null);};
   const jump=(i:number)=>{seek(startOf(t,i));select(t.clips[i].id);};
   const browse=(mode:Picker)=>{pause();setPicker(mode);setMobilePanel(true);};
+  function presets(mode:PresetView){
+    if(busy||drag)return;
+    pause();setPicker(mode);setMobilePanel(true);
+    setChosen(cue?[cue.id]:layers.filter(o=>o.start<=frame&&o.end>frame).map(o=>o.id));
+  }
+  function toggleLayer(key:string){
+    setChosen(ids=>ids.includes(key)?ids.filter(id=>id!==key):[...ids,key]);
+  }
+  function insertPreset(preset:PresetDraft){
+    if(busy||drag)return;
+    const edit=applyPreset(t,preset,selected,frame);
+    apply(edit.timeline,edit.selected,edit.frame);
+    setPicker(null);
+    setFeedback({message:preset.kind==='style'?'Text style applied':'Component inserted'});
+  }
   const toggle=()=>{if(frame===n-1)setFrame(0);setPlaying(!playing);};
   const currentJob=useCallback(async()=>{
     const r=await fetch(jobs(id),{cache:'no-store'});
@@ -173,7 +203,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     const here={timeline:t,selected,frame};
     setHistory(redo?{past:[...history.past,here],future:history.future.slice(0,-1)}
       :{past:history.past.slice(0,-1),future:[...history.future,here]});
-    group.current.key='';pause();setT(next.timeline);setError('');setNotice('');setPicker(null);
+    group.current.key='';pause();setT(next.timeline);setError('');setNotice('');setPicker(null);setFeedback(null);
     setFrame(next.frame);setSelected(next.selected);
   }
   function move(key:string,to:number) {
@@ -194,6 +224,13 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     const updated={...cue,...patch};
     const at=patch.start??(patch.end!=null?patch.end-1:Math.max(cue.start,Math.min(frame,cue.end-1)));
     apply(updateTimelineLayer(t,updated),selected,at,batch);
+  }
+  function resizeBox(boxWidth:number,phase:'preview'|'commit'|'cancel'){
+    if(phase!=='preview')setDrag(null);
+    if(phase==='cancel'||busy||cue?.kind!=='text')return;
+    const next=updateTimelineLayer(t,{...cue,boxWidth});
+    if(phase==='preview')setDrag({timeline:next,frame});
+    else apply(next);
   }
   function editLayer(key:string,action:LayerAction,delta:number,preview=false){
     if(!preview)setDrag(null);
@@ -222,14 +259,36 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     const cut=splitSelection(t,selected,frame);
     apply(cut.timeline,cut.selected);
   }
-  function addText(){
-    const text:TimelineOverlay={id:uid(),kind:'text',text:'New title',start:frame,
-      end:cursor.start+clipFrames(cursor.item),color:'#ffffff',size:80,y:1120,font:'poppins',weight:700};
-    apply({...t,layers:[...(t.layers??[]),text]},text.id);
+  function copy(){
+    const item=copySelection(t,selected);
+    if(!item)return;
+    setClipboard(item);
+    setFeedback({message:'Copied '+splitTarget});
+  }
+  function paste(){
+    if(!clipboard||drag||busy)return;
+    try{
+      const edit=pasteSelection(t,clipboard,frame);
+      apply(edit.timeline,edit.selected,edit.frame);
+      setPicker(null);
+      setFeedback({message:'Pasted '+copiedKind+(edit.truncated?' · trimmed to end of Reel':'')});
+    }catch(e){setFeedback(null);setError(describe(e));}
+  }
+  function addLayer(values:Pick<TimelineOverlay,'kind'|'text'> & Partial<TimelineOverlay>){
+    const layer:TimelineOverlay={id:uid(),start:frame,end:cursor.start+clipFrames(cursor.item),
+      color:'#ffffff',size:80,y:960,...values};
+    apply({...t,layers:[...(t.layers??[]),layer]},layer.id);
     setPicker(null);setMobilePanel(true);
   }
+  function addText(){addLayer({kind:'text',text:'New title',y:1120,font:'poppins',weight:700});}
+  function addGradient(){addLayer({kind:'gradient',text:'Gradient',gradient:{...DEFAULT_GRADIENT}});}
   function pick(source:TimelineSource) {
-    if(source.kind==='audio'){
+    if(picker==='graphic'){
+      if(source.kind!=='image'){setError('Choose an image for a graphic layer.');return;}
+      addLayer({kind:'graphic',text:source.name.slice(0,400)||'Graphic',assetId:source.assetId,
+        imageBox:{x:540,y:960,width:600,opacity:1}});
+      return;
+    }else if(source.kind==='audio'){
       const a:TimelineAudio={id:uid(),assetId:source.assetId,name:source.name,start:frame,end:Math.min(n,frame+source.sourceFrames),
         inFrame:0,volume:0.65,sourceFrames:source.sourceFrames};
       apply({...t,audio:[...t.audio,a]},a.id);
@@ -267,11 +326,18 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
 
   useEffect(()=>{
     function key(e:KeyboardEvent) {
-      if(e.defaultPrevented||busy||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||
+      if(e.defaultPrevented||busy||e.isComposing||e.target instanceof HTMLInputElement&&e.target.type!=='range'||e.target instanceof HTMLTextAreaElement||
         e.target instanceof HTMLSelectElement||e.target instanceof HTMLElement&&e.target.isContentEditable)return;
       if(e.key==='Escape'){setPicker(null);setMobilePanel(false);return;}
       if(picker||drag)return;
       const k=e.key.toLowerCase(), mod=e.ctrlKey||e.metaKey;
+      if(mod&&!e.altKey&&!e.shiftKey&&(k==='c'||k==='v')){
+        if(k==='c'&&window.getSelection()?.toString()||k==='v'&&!clipboard)return;
+        e.preventDefault();
+        if(!e.repeat){if(k==='c')copy();else paste();}
+        return;
+      }
+      if(e.target instanceof HTMLInputElement)return;
       if(mod&&k==='s')void save();
       else if(mod&&k==='z') undo(e.shiftKey);
       else if((mod&&k==='k')||(!mod&&k==='s'))split();
@@ -308,7 +374,8 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       </aside>
       <main className={css.stage}>
         <div className={css.picture}>
-          <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}/>
+          <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}
+            selectedId={picker||busy?'':selected} onBoxResize={resizeBox}/>
         </div>
         <div className={css.transport}>
           <button title="Previous frame" aria-label="Previous frame" onClick={()=>seek(frame-1)}>‹</button>
@@ -320,10 +387,18 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       </main>
       <aside className={css.inspector} data-open={mobilePanel||!!picker}>
         <button className={css.collapse} onClick={()=>{setMobilePanel(false);setPicker(null);}}>Done</button>
-        {picker?<TimelineLibrary candidateId={id} mode={picker} offline={offline} onClose={()=>setPicker(null)} onPick={pick}/>:
+        {inPresets?<TimelinePresets timeline={t} frame={frame} selected={selected} view={picker} onView={presets}
+          chosen={chosen} onChoose={setChosen} onToggle={toggleLayer} onApply={insertPreset}
+          onClose={()=>setPicker(null)} offline={offline}/>:
+        picker?<TimelineLibrary candidateId={id} mode={picker} offline={offline} onClose={()=>setPicker(null)} onPick={pick}/>:
         <div className={css.settings}>
-          <h3>{track?'Audio track':cue?cue.kind==='graphic'?'Graphic layer':'Text layer':'Shot '+(index+1)}<span>{seconds(track?track.end-track.start:cue?cue.end-cue.start:clipFrames(clip))}s</span></h3>
-          {cue?.kind!=='text'&&<h2>{track?.name||cue?.text||clip.name}</h2>}
+          <h3>{track?'Audio track':cue?cue.kind+' layer':'Shot '+(index+1)}<span>{seconds(track?track.end-track.start:cue?cue.end-cue.start:clipFrames(clip))}s</span></h3>
+          {cue&&<div className={css.presetActions}>
+            {cue.kind==='text'&&<button onClick={()=>presets('style')}>Save style</button>}
+            <button onClick={()=>presets('component')}>Save component</button>
+            <button onClick={()=>presets('presets')}>Presets</button>
+          </div>}
+          {(!cue||cue.kind==='graphic')&&<h2>{track?.name||cue?.text||clip.name}</h2>}
           {cue?<TitleInspector key={cue.id} cue={cue} length={n} patch={patchCue} />:
            track?<AudioInspector key={track.id} track={track} length={n} patch={patchSound}
              trim={(edge,d)=>editLayer(track.id,edge,d)} />:
@@ -350,7 +425,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
                 onSet={v=>patchClip({volume:v/100},clip.id,'level-'+clip.id)}/>}
               <h3>Layers <span>{projected.clips[index].overlays.length}</span></h3>
               {projected.clips[index].overlays.map(o=><button key={o.id} className={css.layer} onClick={()=>{seek(start+o.start);select(o.id);}}>
-                <b>{o.kind==='text'?'T':'◩'}</b>{o.text||'Graphic'}</button>)}
+                <b>{o.kind==='text'?'T':o.kind==='gradient'?'◒':'◩'}</b>{o.text||'Graphic'}</button>)}
               <button onClick={addText}>＋ Text at playhead</button>
             </>}
           {(track||cue)&&<button onClick={()=>select(clip.id)}>Back to shot</button>}
@@ -362,16 +437,26 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     <div className={css.tools}>
       <button aria-label="Undo" title="Undo (⌘Z)" disabled={!history.past.length} onClick={()=>undo()}>↶</button>
       <button aria-label="Redo" title="Redo (⇧⌘Z)" disabled={!history.future.length} onClick={()=>undo(true)}>↷</button>
+      <button onClick={copy} disabled={!!busy||!!drag} title={'Copy selected '+splitTarget+' (⌘C / Ctrl+C)'}
+        aria-keyshortcuts="Meta+C Control+C">Copy</button>
+      <button onClick={paste} disabled={!clipboard||!!busy||!!drag} title={'Paste '+(copiedKind??'selection')+' at playhead (⌘V / Ctrl+V)'}
+        aria-keyshortcuts="Meta+V Control+V">Paste</button>
       <button onClick={split} title={canSplit?'Split selected '+splitTarget+' at playhead (S)':'Position the playhead inside the selected '+splitTarget}
         disabled={!canSplit}>Split {splitTarget}</button>
       <button disabled={t.clips.length>=40||n>=MAX_TIMELINE_FRAMES} onClick={()=>browse('insert')}>＋ Shot</button>
       <button onClick={addText}>＋ Text</button>
+      <button onClick={addGradient}>＋ Gradient</button>
+      <button onClick={()=>browse('graphic')}>＋ Graphic</button>
       <button onClick={()=>browse('audio')}>＋ Audio</button>
+      <button className={css.presets} aria-pressed={inPresets} title="Reusable styles and components"
+        onClick={()=>inPresets?setPicker(null):presets('presets')}>Presets</button>
       <button className={css.mobile} onClick={()=>{setMobilePanel(true);setPicker(null);}}>Inspect</button>
       <button className={css.reset} onClick={()=>{const initial=saved.timelineOriginal;apply(initial,initial.clips[0].id,0);setPicker(null);}}
         disabled={JSON.stringify(t)===JSON.stringify(saved.timelineOriginal)}>Restore original</button>
     </div>
+    {feedback&&<div className={css.feedback} role="status">{feedback.message}</div>}
     <TimelineTracks timeline={t} frame={playhead} selectedId={selected}
+      choosing={picker==='component'?chosen:undefined} onToggleLayer={toggleLayer}
       onSeek={seek} onSelect={select} onTrim={trim} onMove={move}
       onLayerEdit={editLayer} onLayerPreview={(key,action,d)=>editLayer(key,action,d,true)}
       onLayerCancel={()=>setDrag(null)}
@@ -380,8 +465,18 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
 }
 
 function TitleInspector({cue,length,patch}:{cue:TimelineOverlay;length:number;patch:(p:Partial<TimelineOverlay>,batch?:string)=>void}){
+  const box=cue.imageBox;
+  const adjust=(key:keyof NonNullable<typeof box>,value:number)=>{
+    if(box)patch({imageBox:{...box,[key]:value}},cue.id+'-image-'+key);
+  };
   return <>
-    {cue.kind==='graphic'?<>
+    {cue.kind==='gradient'?<GradientInspector cue={cue} patch={patch}/>:box?<>
+      <Range name="Width" min={50} max={1080} unit=" px" value={box.width} onSet={v=>adjust('width',v)}/>
+      <Range name="Horizontal position" min={0} max={1080} value={box.x} onSet={v=>adjust('x',v)}/>
+      <Range name="Vertical position" min={0} max={1920} value={box.y} onSet={v=>adjust('y',v)}/>
+      <Range name="Opacity" min={0} max={100} unit="%" value={Math.round(box.opacity*100)} onSet={v=>adjust('opacity',v/100)}/>
+      <button onClick={()=>patch({imageBox:{...box,x:540,y:960}})}>Centre graphic</button>
+    </>:cue.kind==='graphic'?<>
       <p>Converting keeps the wording and timing. It replaces the artwork, including any logo and shading on this layer, with plain text. Undo restores it.</p>
       <button onClick={()=>patch({kind:'text',assetId:undefined,enterFrames:undefined,font:'poppins',weight:700})}>Convert to text</button>
     </>:<TextStyleFields cue={cue} patch={patch}/>}
