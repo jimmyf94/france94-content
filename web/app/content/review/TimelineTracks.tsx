@@ -3,12 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import {
-  clipFrames, MAX_TIMELINE_FRAMES, timelineFrames, TIMELINE_FPS,
+  clipFrames, getTimelineLayers, layerDeltaLimits, MAX_TIMELINE_FRAMES, timelineFrames, TIMELINE_FPS,
   type ReelTimeline, type TimelineClip,
 } from '@fr94/reel-timeline';
 import styles from './TimelineTracks.module.css';
 
 type Edge = 'in' | 'out';
+type LayerAction = 'move' | Edge;
+type LayerEdit = (id: string, action: LayerAction, deltaFrames: number) => void;
 type Props = {
   timeline: ReelTimeline;
   frame: number;
@@ -17,6 +19,9 @@ type Props = {
   onSelect: (id: string) => void;
   onTrim: (id: string, edge: Edge, deltaFrames: number) => void;
   onMove: (id: string, toIndex: number) => void;
+  onLayerEdit: LayerEdit;
+  onLayerPreview?: LayerEdit;
+  onLayerCancel?: () => void;
   posterUrl: (assetId: string) => string;
 };
 
@@ -24,6 +29,7 @@ type Shot = { clip: TimelineClip; start: number; end: number; index: number };
 type Block = { id: string; label: string; start: number; end: number };
 type Action =
   | { kind: 'seek' }
+  | { kind: 'layer'; block: Block; action: LayerAction; min: number; max: number }
   | { kind: 'move'; shot: Shot; target: number }
   | { kind: 'trim'; shot: Shot; edge: Edge; min: number; max: number };
 type Gesture = Action & { pointer: number; x: number; delta: number };
@@ -45,16 +51,12 @@ function lanes(blocks: Block[]) {
 
 function arrange(timeline: ReelTimeline) {
   let end = 0;
-  const titles: Block[] = [];
+  const titles = getTimelineLayers(timeline).map(({ id, start, end, text, kind }) => ({
+    id, start, end, label: text.trim() || (kind === 'graphic' ? 'Graphic' : 'Text'),
+  }));
   const shots = timeline.clips.map((clip, index) => {
     const start = end;
     end += clipFrames(clip);
-    for (const cue of clip.overlays) {
-      titles.push({
-        id: cue.id, start: start + cue.start, end: start + cue.end,
-        label: cue.text.trim() || (cue.kind === 'graphic' ? 'Graphic' : 'Text'),
-      });
-    }
     return { clip, index, start, end };
   });
   return {
@@ -77,11 +79,22 @@ function TrackIcon({ type }: { type: 'video' | 'titles' | 'audio' }) {
   );
 }
 
-export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, onTrim, onMove, posterUrl }: Props) {
+export function TimelineTracks({
+  timeline, frame, selectedId, onSeek, onSelect, onTrim, onMove,
+  onLayerEdit, onLayerPreview, onLayerCancel, posterUrl,
+}: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
   const [zoom, setZoom] = useState(1);
-  const [drag, setDrag] = useState<Gesture | null>(null);
+  const [drag, drawGesture] = useState<Gesture | null>(null);
+  // Pointer-up and lostpointercapture can arrive together before React paints.
+  // Clear the active gesture synchronously to commit or cancel exactly once.
+  const gesture = useRef<Gesture | null>(null);
+  const scrollTick = useRef<number | null>(null);
+  function setDrag(next: Gesture | null) {
+    gesture.current = next;
+    drawGesture(next);
+  }
   const { shots, titles, audio } = useMemo(() => arrange(timeline), [timeline]);
   const total = timelineFrames(timeline);
   const pixels = (Math.max(1, width - rail - 10) / total) * zoom;
@@ -89,6 +102,13 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
     .find(step => step * pixels >= 53) ?? total;
   const moving = drag?.kind === 'move' && Math.abs(drag.delta * pixels) >= 4 ? drag : null;
   const trimming = drag?.kind === 'trim' ? drag : null;
+  const layer = drag?.kind === 'layer' ? {
+    id: drag.block.id,
+    start: drag.block.start + (drag.action === 'out' ? 0 : drag.delta),
+    end: drag.block.end + (drag.action === 'in' ? 0 : drag.delta),
+    verb: drag.action === 'move' ? 'Move' : 'Trim ' + drag.action,
+  } : null;
+  const selectedBlock = [...titles, ...audio].flat().find(b => b.id === selectedId);
   const playX = clamp(frame, 0, total) * pixels;
 
   useEffect(() => {
@@ -112,13 +132,44 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
     return clientX - el.getBoundingClientRect().left - rail + el.scrollLeft;
   }
 
+  function stopScroll() {
+    if (scrollTick.current !== null) cancelAnimationFrame(scrollTick.current);
+    scrollTick.current = null;
+  }
+  function cancel(pointer?: number) {
+    const active = gesture.current;
+    if (!active || (pointer !== undefined && active.pointer !== pointer)) return;
+    stopScroll();
+    setDrag(null);
+    if (active.kind === 'layer') onLayerCancel?.();
+  }
+
+  useEffect(() => {
+    const blur = () => cancel();
+    const key = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape' && gesture.current) { e.preventDefault(); cancel(); }
+    };
+    window.addEventListener('blur', blur);
+    window.addEventListener('keydown', key, true);
+    return () => {
+      window.removeEventListener('blur', blur);
+      window.removeEventListener('keydown', key, true);
+    };
+  }, [onLayerCancel]);
+  useEffect(() => stopScroll, []);
+
   function begin(e: PointerEvent, action: Action) {
-    if (e.button !== 0 || !e.isPrimary || drag) return;
+    if (e.button !== 0 || !e.isPrimary || gesture.current) return;
     const x = localX(e.clientX);
     e.currentTarget.setPointerCapture(e.pointerId);
     setDrag({ ...action, pointer: e.pointerId, x, delta: 0 });
     if (action.kind === 'seek') onSeek(clamp(Math.round(x / pixels), 0, total - 1));
-    else {
+    else if (action.kind === 'layer') {
+      const { start, end, id } = action.block;
+      onSeek(action.action === 'move' ? clamp(Math.floor(x / pixels), start, end - 1)
+        : action.action === 'in' ? start : end - 1);
+      onSelect(id);
+    } else {
       const { start, end, clip } = action.shot;
       onSeek(action.kind === 'move' ? clamp(Math.floor(x / pixels), start, end - 1)
         : action.edge === 'in' ? start : end - 1);
@@ -126,20 +177,44 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
     }
   }
 
-  // Keep the gesture local until release so one drag creates one undo step.
-  function update(e: PointerEvent, commit = false) {
-    if (!drag || e.pointerId !== drag.pointer) return;
-    const el = viewport.current!;
+  // Continue scrolling even when a zoomed-in drag pauses at the viewport edge.
+  function autoScroll(clientX: number) {
+    const el = viewport.current;
+    if (!gesture.current || !el || zoom === 1) return;
     const bounds = el.getBoundingClientRect();
-    if (!commit && zoom > 1) {
-      if (e.clientX > bounds.right - 20) el.scrollLeft += 10;
-      if (e.clientX < bounds.left + rail + 20) el.scrollLeft -= 10;
-    }
-    const x = localX(e.clientX);
+    const dx = Math.max(0, clientX - bounds.right + 24) - Math.max(0, bounds.left + rail + 24 - clientX);
+    if (!dx) return;
+    scrollTick.current = requestAnimationFrame(() => {
+      scrollTick.current = null;
+      const before = el.scrollLeft;
+      el.scrollLeft += clamp(Math.sign(dx) * Math.ceil(Math.abs(dx) / 2), -18, 18);
+      if (before === el.scrollLeft || !gesture.current) return;
+      update(clientX, gesture.current.pointer);
+    });
+  }
+
+  // Preview relative to the original item and create just one undo step on release.
+  function update(clientX: number, pointer: number, commit = false) {
+    const drag = gesture.current;
+    if (!drag || pointer !== drag.pointer) return;
+    stopScroll();
+    if (!commit) autoScroll(clientX);
+    const x = localX(clientX);
     const delta = Math.round((x - drag.x) / pixels);
     if (commit) setDrag(null);
     if (drag.kind === 'seek') {
       onSeek(clamp(Math.round(x / pixels), 0, total - 1));
+    } else if (drag.kind === 'layer') {
+      const { block, action, min, max } = drag;
+      const click = action === 'move' && Math.abs(x - drag.x) < 3 && !drag.delta;
+      const bounded = clamp(click ? 0 : delta, min, max);
+      if (commit) {
+        if (bounded) onLayerEdit(block.id, action, bounded);
+        else onLayerCancel?.();
+      } else if (bounded !== drag.delta) {
+        setDrag({ ...drag, delta: bounded });
+        onLayerPreview?.(block.id, action, bounded);
+      }
     } else if (drag.kind === 'move') {
       // Drop either side of the midpoint of the neighbouring shot.
       const target = Math.abs(x - drag.x) < 4 ? drag.shot.index : shots.filter(s => {
@@ -183,6 +258,59 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
     );
   }
 
+  function layerHandle(block: Block, edge: Edge, value: number) {
+    const at = edge === 'in' ? block.start : block.end;
+    const { min, max } = layerDeltaLimits(timeline, block.id, edge);
+    const label = 'Trim ' + edge + ' · ' + block.label;
+    return (
+      <span className={styles.handle} data-edge={edge} role="slider" tabIndex={0} key={edge}
+        aria-label={label} aria-valuemin={at + min} aria-valuemax={at + max} aria-valuenow={value}
+        aria-valuetext={seconds(value)} title={label + ' · Drag or use arrow keys'}
+        onPointerDown={e => begin(e, { kind: 'layer', block, action: edge, min, max })}
+        onKeyDown={e => keyboard(e, d => {
+          const change = clamp(d, min, max);
+          if (change) onLayerEdit(block.id, edge, change);
+        })} />
+    );
+  }
+
+  function blockItem(block: Block) {
+    const { id, label } = block;
+    const selected = id === selectedId;
+    const active = id === layer?.id;
+    const { start, end } = active ? layer : block;
+    const width = Math.max(2, (end - start) * pixels - 2);
+    return (
+      <div key={id} className={styles.item} data-drag={active} data-selected={selected}
+        data-small={width < 44} data-head={width < 44 && start * pixels < 11} style={{ left: start * pixels, width }}>
+        {active && <span className={styles.ghost} aria-hidden="true"
+          style={{ left: (block.start - start) * pixels, width: Math.max(2, (block.end - block.start) * pixels - 2) }} />}
+        <button type="button" className={styles.block} aria-pressed={selected}
+          title={label + ' · ' + seconds(start) + ' – ' + seconds(end) + ' · Drag to move or use Option + arrow keys'}
+          onPointerDown={e => begin(e, {
+            kind: 'layer', action: 'move', block, ...layerDeltaLimits(timeline, id, 'move'),
+          })}
+          onClick={e => {
+            if (e.detail) return;
+            onSeek(frame >= start && frame < end ? frame : start);
+            onSelect(id);
+          }}
+          onKeyDown={e => keyboard(e, d => {
+            if (e.altKey) {
+              const { min, max } = layerDeltaLimits(timeline, id, 'move');
+              const change = clamp(d, min, max);
+              if (change) onLayerEdit(id, 'move', change);
+            } else {
+              onSeek(clamp(frame + d, 0, total - 1));
+              onSelect(id);
+            }
+          })}>{label}</button>
+        {selected && layerHandle(block, 'in', start)}
+        {selected && layerHandle(block, 'out', end)}
+      </div>
+    );
+  }
+
   function blocks(type: 'titles' | 'audio', rows: Block[][]) {
     return (
       <div className={styles.row} data-track={type}>
@@ -190,16 +318,7 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
         <div className={styles.content}>
           {rows.map((items, i) => (
             <div className={styles.lane} key={i}>
-              {items.map(b => (
-                <button key={b.id} type="button" className={styles.block}
-                  aria-pressed={selectedId === b.id}
-                  style={{ left: b.start * pixels, width: Math.max(2, (b.end - b.start) * pixels - 2) }}
-                  title={b.label + ' · ' + seconds(b.start) + ' – ' + seconds(b.end)}
-                  onClick={e => {
-                    onSeek(e.detail ? clamp(Math.floor(localX(e.clientX) / pixels), b.start, b.end - 1) : b.start);
-                    onSelect(b.id);
-                  }}>{b.label}</button>
-              ))}
+              {items.map(blockItem)}
             </div>
           ))}
         </div>
@@ -211,9 +330,13 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
     <section className={styles.tracks} aria-label="Timeline">
       <div className={styles.tools}>
         <span aria-live="polite">
-          {trimming ? 'Trim ' + trimming.edge + ' · ' +
+          {layer ? layer.verb + ' · ' + seconds(layer.start) + ' – ' + seconds(layer.end) +
+            ' · ' + seconds(layer.end - layer.start)
+            : trimming ? 'Trim ' + trimming.edge + ' · ' +
             seconds(clipFrames(trimming.shot.clip) + (trimming.edge === 'in' ? -1 : 1) * trimming.delta)
             : moving ? 'Move to shot ' + (moving.target + 1)
+              : selectedBlock ? <>{seconds(selectedBlock.start)} – {seconds(selectedBlock.end)}
+                <span className={styles.hint}>Drag to move · Pull edges to trim · S to split</span></>
               : shots.length + (shots.length === 1 ? ' shot' : ' shots') + ' · ' + seconds(total)}
         </span>
         <button type="button" disabled={zoom === 1} aria-label="Zoom out" onClick={() => setZoom(Math.max(1, zoom / 2))}>−</button>
@@ -221,8 +344,8 @@ export function TimelineTracks({ timeline, frame, selectedId, onSeek, onSelect, 
         <button type="button" disabled={zoom >= 32} aria-label="Zoom in" onClick={() => setZoom(zoom * 2)}>+</button>
       </div>
       <div className={styles.viewport} ref={viewport}
-        onPointerMove={e => update(e)} onPointerUp={e => update(e, true)}
-        onPointerCancel={() => setDrag(null)} onLostPointerCapture={() => setDrag(null)}>
+        onPointerMove={e => update(e.clientX, e.pointerId)} onPointerUp={e => update(e.clientX, e.pointerId, true)}
+        onPointerCancel={e => cancel(e.pointerId)} onLostPointerCapture={e => cancel(e.pointerId)}>
         <div className={styles.strip} style={{ width: total * pixels + rail + 10 }}>
           <div className={styles.scale}>
             <span className={styles.rail} />

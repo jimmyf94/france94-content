@@ -1,13 +1,15 @@
 'use client';
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, setClips,
-  splitTimeline, timelineFrames, trimTimeline,
+  canSplitSelection, editTimelineLayer, getTimelineLayers, projectTimelineLayers,
+  removeTimelineLayer, splitSelection, timelineFrames, trimTimeline, updateTimelineLayer, type LayerAction,
   type ReelTimeline, type TimelineAudio, type TimelineClip, type TimelineOverlay, type TimelineSource,
 } from '@fr94/reel-timeline';
 import { TimelineTracks } from './TimelineTracks';
 import { TimelineLibrary } from './TimelineLibrary';
 import { TimelinePreview } from './TimelinePreview';
+import { TextStyleFields } from './TimelineText';
 import css from './TimelineEditor.module.css';
 
 type Snapshot = {
@@ -21,6 +23,7 @@ type RenderJob = {
 type Reel = {id:string; title:string|null};
 type Props = {candidateId:string; offline?:boolean; reels?:Reel[]; onExit?:()=>void};
 type Picker = 'replace'|'insert'|'audio';
+type Edit = {timeline: ReelTimeline; selected: string; frame: number};
 const uid = () => crypto.randomUUID();
 const seconds = (f:number) => (f/30).toFixed(2);
 const tc = (f:number) => [Math.floor(f/1800),Math.floor(f/30)%60,f%30].map(v=>String(v).padStart(2,'0')).join(':');
@@ -91,18 +94,24 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const [notice,setNotice]=useState('');
   const [job,setJob]=useState<RenderJob|null>(null);
   const [mobilePanel,setMobilePanel]=useState(false);
-  const [history,setHistory]=useState<{past:ReelTimeline[];future:ReelTimeline[]}>({past:[],future:[]});
+  const [history,setHistory]=useState<{past:Edit[];future:Edit[]}>({past:[],future:[]});
+  const [drag,setDrag]=useState<{timeline:ReelTimeline;frame:number}|null>(null);
   const group=useRef({key:'',at:0});
   const n=timelineFrames(t);
   const cursor=clipAt(t,frame);
-  const found=t.clips.findIndex(c=>c.id===selected||c.overlays.some(o=>o.id===selected));
+  const current=drag?.timeline??t;
+  const projected=useMemo(()=>projectTimelineLayers(current),[current]);
+  const layers=useMemo(()=>getTimelineLayers(current),[current]);
+  const found=t.clips.findIndex(c=>c.id===selected);
   const index=found<0?cursor.index:found;
   const clip=t.clips[index];
   const start=startOf(t,index);
-  const cue=clip.overlays.find(o=>o.id===selected);
-  const track=t.audio.find(a=>a.id===selected);
-  const dirty=JSON.stringify(t)!==JSON.stringify(saved.timeline);
-  const canSplit=cursor.local>0 && t.clips.length<40;
+  const cue=layers.find(o=>o.id===selected);
+  const track=current.audio.find(a=>a.id===selected);
+  const dirty=useMemo(()=>JSON.stringify(t)!==JSON.stringify(saved.timeline),[t,saved.timeline]);
+  const canSplit=!drag&&!busy&&canSplitSelection(t,selected,frame);
+  const splitTarget=track?'audio':cue?.kind??'shot';
+  const playhead=drag?.frame??frame;
   const playable=job?.status==='produced' && !dirty && !!saved.timelineRevision
     && job.reel_specification?.timelineRevision===saved.timelineRevision;
   const rendering=job?.status==='rendering'||job?.status==='queued';
@@ -113,11 +122,11 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     const next=bound(at,n-1);
     setFrame(next);
     const target=clipAt(t,next);
-    if(target.index!==index && !track) setSelected(target.item.id);
+    if(target.index!==index && !track && !cue) setSelected(target.item.id);
   };
   useEffect(()=>{
-    if(playing && !track && index!==cursor.index)setSelected(cursor.item.id);
-  },[playing,track,index,cursor.index,cursor.item.id]);
+    if(playing && !track && !cue && index!==cursor.index)setSelected(cursor.item.id);
+  },[playing,track,cue,index,cursor.index,cursor.item.id]);
   const select=(key:string)=>{setSelected(key);setPicker(null);};
   const jump=(i:number)=>{seek(startOf(t,i));select(t.clips[i].id);};
   const browse=(mode:Picker)=>{pause();setPicker(mode);setMobilePanel(true);};
@@ -155,16 +164,17 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     if(JSON.stringify(next)===JSON.stringify(t)) return;
     const same=batch && group.current.key===batch && Date.now()-group.current.at<600;
     group.current={key:batch,at:Date.now()};
-    setHistory(h=>({past:same?h.past:[...h.past.slice(-59),t],future:[]}));
+    setHistory(h=>({past:same?h.past:[...h.past.slice(-59),{timeline:t,selected,frame}],future:[]}));
     pause();setError('');setNotice('');setT(next);setSelected(key);setFrame(bound(at,timelineFrames(next)-1));
   }
   function undo(redo=false) {
     const next=(redo?history.future:history.past).at(-1);
-    if(!next||busy)return;
-    setHistory(redo?{past:[...history.past,t],future:history.future.slice(0,-1)}
-      :{past:history.past.slice(0,-1),future:[...history.future,t]});
-    group.current.key='';pause();setT(next);setError('');setNotice('');setPicker(null);
-    const at=Math.min(frame,timelineFrames(next)-1);setFrame(at);setSelected(clipAt(next,at).item.id);
+    if(!next||busy||drag)return;
+    const here={timeline:t,selected,frame};
+    setHistory(redo?{past:[...history.past,here],future:history.future.slice(0,-1)}
+      :{past:history.past.slice(0,-1),future:[...history.future,here]});
+    group.current.key='';pause();setT(next.timeline);setError('');setNotice('');setPicker(null);
+    setFrame(next.frame);setSelected(next.selected);
   }
   function move(key:string,to:number) {
     const list=[...t.clips],from=list.findIndex(v=>v.id===key);
@@ -180,14 +190,28 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     apply({...t,clips:t.clips.map(c=>c.id===clip.id?{...c,...patch}:c)},key,frame,batch);
   }
   function patchCue(patch:Partial<TimelineOverlay>,batch=''){
-    patchClip({overlays:clip.overlays.map(o=>o.id===selected?{...o,...patch}:o)},selected,batch);
+    if (!cue) return;
+    const updated={...cue,...patch};
+    const at=patch.start??(patch.end!=null?patch.end-1:Math.max(cue.start,Math.min(frame,cue.end-1)));
+    apply(updateTimelineLayer(t,updated),selected,at,batch);
+  }
+  function editLayer(key:string,action:LayerAction,delta:number,preview=false){
+    if(!preview)setDrag(null);
+    if(busy)return;
+    const next=editTimelineLayer(t,key,action,delta);
+    const item=next.audio.find(a=>a.id===key)??getTimelineLayers(next).find(o=>o.id===key);
+    if(!item||next===t){setDrag(null);return;}
+    const at=action==='out'?item.end-1:action==='in'?item.start:
+      Math.max(item.start,Math.min(item.end-1,frame+delta));
+    pause();
+    if(preview)setDrag({timeline:next,frame:at});
+    else apply(next,key,at);
   }
   function patchSound(patch:Partial<TimelineAudio>,batch=''){
     apply({...t,audio:t.audio.map(a=>a.id===selected?{...a,...patch}:a)},selected,frame,batch);
   }
   function remove(){
-    if(cue) patchClip({overlays:clip.overlays.filter(o=>o.id!==selected)},clip.id);
-    else if(track) apply({...t,audio:t.audio.filter(a=>a.id!==selected)},cursor.item.id);
+    if(cue||track) apply(removeTimelineLayer(t,selected),cursor.item.id);
     else if(t.clips.length>1){
       const next=setClips(t,t.clips.filter(c=>c.id!==clip.id)),i=Math.min(index,next.clips.length-1);
       apply(next,next.clips[i].id,startOf(next,i));
@@ -195,13 +219,13 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   }
   function split(){
     if(!canSplit)return;
-    const next=splitTimeline(t,frame);
-    apply(next,clipAt(next,frame).item.id);
+    const cut=splitSelection(t,selected,frame);
+    apply(cut.timeline,cut.selected);
   }
   function addText(){
-    const text:TimelineOverlay={id:uid(),kind:'text',text:'New title',start:cursor.local,
-      end:clipFrames(cursor.item),color:'#ffffff',size:80,y:1120};
-    apply({...t,clips:t.clips.map(c=>c===cursor.item?{...c,overlays:[...c.overlays,text]}:c)},text.id);
+    const text:TimelineOverlay={id:uid(),kind:'text',text:'New title',start:frame,
+      end:cursor.start+clipFrames(cursor.item),color:'#ffffff',size:80,y:1120};
+    apply({...t,layers:[...(t.layers??[]),text]},text.id);
     setPicker(null);setMobilePanel(true);
   }
   function pick(source:TimelineSource) {
@@ -246,7 +270,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       if(e.defaultPrevented||busy||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||
         e.target instanceof HTMLSelectElement||e.target instanceof HTMLElement&&e.target.isContentEditable)return;
       if(e.key==='Escape'){setPicker(null);setMobilePanel(false);return;}
-      if(picker)return;
+      if(picker||drag)return;
       const k=e.key.toLowerCase(), mod=e.ctrlKey||e.metaKey;
       if(mod&&k==='s')void save();
       else if(mod&&k==='z') undo(e.shiftKey);
@@ -276,7 +300,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     <div className={css.work}>
       <aside className={css.shots}>
         <h3>Sequence <span>{t.clips.length}</span></h3>
-        {t.clips.map((s,i)=><button key={s.id} aria-current={i===index} onClick={()=>jump(i)}>
+        {projected.clips.map((s,i)=><button key={s.id} aria-current={i===index} onClick={()=>jump(i)}>
           <img alt="" src={src(s)} loading="lazy" />
           <span><b>{s.name}</b><small>{seconds(clipFrames(s))}s · {s.overlays.length} {s.overlays.length===1?'layer':'layers'}</small></span>
         </button>)}
@@ -284,13 +308,13 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       </aside>
       <main className={css.stage}>
         <div className={css.picture}>
-          <TimelinePreview timeline={t} frame={frame} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}/>
+          <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}/>
         </div>
         <div className={css.transport}>
           <button title="Previous frame" aria-label="Previous frame" onClick={()=>seek(frame-1)}>‹</button>
           <button className={css.play} aria-label={playing?'Pause':'Play'} onClick={toggle}>{playing?'Ⅱ':'▶'}</button>
           <button title="Next frame" aria-label="Next frame" onClick={()=>seek(frame+1)}>›</button>
-          <output>{tc(frame)} <span>/ {tc(n)}</span></output>
+          <output>{tc(playhead)} <span>/ {tc(n)}</span></output>
           <button aria-pressed={muted} onClick={()=>setMuted(!muted)}>{muted?'Unmute':'Mute'}</button>
         </div>
       </main>
@@ -299,9 +323,10 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         {picker?<TimelineLibrary candidateId={id} mode={picker} offline={offline} onClose={()=>setPicker(null)} onPick={pick}/>:
         <div className={css.settings}>
           <h3>{track?'Audio track':cue?cue.kind==='graphic'?'Graphic layer':'Text layer':'Shot '+(index+1)}<span>{seconds(track?track.end-track.start:cue?cue.end-cue.start:clipFrames(clip))}s</span></h3>
-          <h2>{track?.name||cue?.text||clip.name}</h2>
-          {cue?<TitleInspector key={cue.id} cue={cue} length={clipFrames(clip)} patch={patchCue} />:
-           track?<AudioInspector track={track} length={n} patch={patchSound} />:
+          {cue?.kind!=='text'&&<h2>{track?.name||cue?.text||clip.name}</h2>}
+          {cue?<TitleInspector key={cue.id} cue={cue} length={n} patch={patchCue} />:
+           track?<AudioInspector key={track.id} track={track} length={n} patch={patchSound}
+             trim={(edge,d)=>editLayer(track.id,edge,d)} />:
             <>
               <button className={css.replace} onClick={()=>browse('replace')}>Replace footage</button>
               {clip.kind==='video' && clip.sourceFrames>clipFrames(clip) &&
@@ -323,8 +348,8 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
               </div>
               {clip.kind==='video'&&<Range name="Shot volume" unit="%" min={0} max={100} value={Math.round(volume*100)}
                 onSet={v=>patchClip({volume:v/100},clip.id,'level-'+clip.id)}/>}
-              <h3>Layers <span>{clip.overlays.length}</span></h3>
-              {clip.overlays.map(o=><button key={o.id} className={css.layer} onClick={()=>{select(o.id);seek(start+o.start);}}>
+              <h3>Layers <span>{projected.clips[index].overlays.length}</span></h3>
+              {projected.clips[index].overlays.map(o=><button key={o.id} className={css.layer} onClick={()=>{seek(start+o.start);select(o.id);}}>
                 <b>{o.kind==='text'?'T':'◩'}</b>{o.text||'Graphic'}</button>)}
               <button onClick={addText}>＋ Text at playhead</button>
             </>}
@@ -337,7 +362,8 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
     <div className={css.tools}>
       <button aria-label="Undo" title="Undo (⌘Z)" disabled={!history.past.length} onClick={()=>undo()}>↶</button>
       <button aria-label="Redo" title="Redo (⇧⌘Z)" disabled={!history.future.length} onClick={()=>undo(true)}>↷</button>
-      <button onClick={split} title="Split at playhead (S)" disabled={!canSplit}>Split</button>
+      <button onClick={split} title={canSplit?'Split selected '+splitTarget+' at playhead (S)':'Position the playhead inside the selected '+splitTarget}
+        disabled={!canSplit}>Split {splitTarget}</button>
       <button disabled={t.clips.length>=40||n>=MAX_TIMELINE_FRAMES} onClick={()=>browse('insert')}>＋ Shot</button>
       <button onClick={addText}>＋ Text</button>
       <button onClick={()=>browse('audio')}>＋ Audio</button>
@@ -345,53 +371,42 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       <button className={css.reset} onClick={()=>{const initial=saved.timelineOriginal;apply(initial,initial.clips[0].id,0);setPicker(null);}}
         disabled={JSON.stringify(t)===JSON.stringify(saved.timelineOriginal)}>Restore original</button>
     </div>
-    <TimelineTracks timeline={t} frame={frame} selectedId={selected}
-      onSeek={at=>{seek(at);setSelected(clipAt(t,at).item.id);}}
-      onSelect={key=>{select(key); if(!t.clips.some(c=>c.id===key))setMobilePanel(true);}} onTrim={trim} onMove={move}
+    <TimelineTracks timeline={t} frame={playhead} selectedId={selected}
+      onSeek={seek} onSelect={select} onTrim={trim} onMove={move}
+      onLayerEdit={editLayer} onLayerPreview={(key,action,d)=>editLayer(key,action,d,true)}
+      onLayerCancel={()=>setDrag(null)}
       posterUrl={id=>src(t.clips.find(c=>c.assetId===id)!)}/>
   </div>;
 }
 
 function TitleInspector({cue,length,patch}:{cue:TimelineOverlay;length:number;patch:(p:Partial<TimelineOverlay>,batch?:string)=>void}){
-  const [text,setText]=useState(cue.text);
-  useEffect(()=>{setText(cue.text);},[cue.text]);
   return <>
     {cue.kind==='graphic'?<>
       <p>Converting keeps the wording and timing. It replaces the artwork, including any logo and shading on this layer, with plain text. Undo restores it.</p>
       <button onClick={()=>patch({kind:'text',assetId:undefined,enterFrames:undefined})}>Convert to text</button>
-    </>:<>
-      <textarea aria-label="Title" rows={3} value={text} maxLength={400} onFocus={e=>e.target.select()}
-        onChange={e=>{setText(e.target.value);if(e.target.value.trim())patch({text:e.target.value},cue.id+'text');}}
-        onBlur={()=>setText(cue.text)}/>
-      <div className={css.fields}><label className={css.timeField}>Colour<input type="color" value={cue.color}
-        onChange={e=>patch({color:e.target.value},cue.id+'color')}/></label>
-        <label className={css.timeField}>Placement<select value={cue.y} onChange={e=>patch({y:Number(e.target.value)})}>
-          {![400,960,1420].includes(cue.y)&&<option value={cue.y}>Custom</option>}
-          <option value="400">Top</option><option value="960">Centre</option><option value="1420">Bottom</option>
-        </select></label></div>
-      <Range name="Size" min={24} max={180} value={cue.size} onSet={size=>patch({size},cue.id+'size')}/>
-      <Range name="Vertical position" min={80} max={1840} value={cue.y} onSet={y=>patch({y},cue.id+'pos')}/>
-    </>}
+    </>:<TextStyleFields cue={cue} patch={patch}/>}
     <div className={css.fields}>
-      <TimeField name="Start in shot · s" value={cue.start} min={0} max={cue.end-1} onSet={start=>patch({start})}/>
-      <TimeField name="End in shot · s" value={cue.end} min={cue.start+1} max={length} onSet={end=>patch({end})}/>
+      <TimeField name="Start in Reel · s" value={cue.start} min={0} max={cue.end-1} onSet={start=>patch({start})}/>
+      <TimeField name="End in Reel · s" value={cue.end} min={cue.start+1} max={length} onSet={end=>patch({end})}/>
     </div>
   </>;
 }
 
-function AudioInspector({track:a,length,patch}:{track:TimelineAudio;length:number;patch:(p:Partial<TimelineAudio>,batch?:string)=>void}){
+function AudioInspector({track:a,length,patch,trim}:{
+  track:TimelineAudio;length:number;trim:(edge:'in'|'out',delta:number)=>void;
+  patch:(p:Partial<TimelineAudio>,batch?:string)=>void}){
   const span=a.end-a.start;
   return <>
     <Range name="Volume" value={Math.round(a.volume*100)} min={0} max={100} unit="%" onSet={v=>patch({volume:v/100},a.id+'volume')}/>
     <div className={css.fields}>
-      <TimeField name="Start in Reel · s" value={a.start} min={0} max={length-1}
-        onSet={start=>patch({start,end:Math.min(length,start+span)})}/>
+      <TimeField name="Start in Reel · s" value={a.start} min={Math.max(0,a.start-a.inFrame)} max={a.end-1}
+        onSet={start=>trim('in',start-a.start)}/>
       <TimeField name="End in Reel · s" value={a.end} min={a.start+1} max={Math.min(length,a.start+a.sourceFrames-a.inFrame)}
-        onSet={end=>patch({end})}/>
+        onSet={end=>trim('out',end-a.end)}/>
       <TimeField name="Source in · s" value={a.inFrame} min={0} max={a.sourceFrames-1}
         onSet={inFrame=>patch({inFrame,end:a.start+Math.min(span,a.sourceFrames-inFrame)})}/>
     </div>
     <button onClick={()=>patch({volume:a.volume?0:1})}>{a.volume?'Mute track':'Unmute track'}</button>
-    <p>Audio stays on the Reel clock when you reorder shots.</p>
+    <p>Drag the middle to move audio. Trim the ends to keep the remaining sound in sync.</p>
   </>;
 }

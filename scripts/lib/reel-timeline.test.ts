@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { clipAt, clipFrames, parseTimeline, replaceShot, setClips, splitTimeline, timelineAssetIds,
-  timelineFrames, trimTimeline, type ReelTimeline } from './reel-timeline.js';
+import { canSplitSelection, clipAt, clipFrames, editTimelineLayer, getTimelineLayers, layerDeltaLimits,
+  parseTimeline, projectTimelineLayers, removeTimelineLayer, replaceShot, setClips, splitSelection,
+  splitTimeline, timelineAssetIds, timelineFrames, trimTimeline, type ReelTimeline } from './reel-timeline.js';
 
 function draft(): ReelTimeline {
   const full = { id: 'art', kind: 'graphic' as const, assetId: randomUUID(), text: 'Title',
@@ -47,6 +48,84 @@ test('trim keeps edge layers pinned and never extends past the source', () => {
   assert.equal(shortened.clips[0]!.overlays.length,1);
   assert.equal(shortened.audio[0]!.end,55);
   assert.equal(clipFrames(trimTimeline(t,'a','out',-500).clips[0]!),1);
+});
+
+test('cutting only audio at a shot boundary preserves the source clock and selects the new half', () => {
+  const t = draft();
+  const {timeline,selected} = splitSelection(t,'sound',90,()=> 'tail');
+  const next = parseTimeline(timeline);
+  assert.equal(selected,'tail');
+  assert.deepEqual(next.clips,t.clips);
+  assert.deepEqual(next.audio,[{...t.audio[0],end:90},{...t.audio[0],id:'tail',start:90,inFrame:140}]);
+  for (const [id,f] of [['sound',10],['sound',120],['detail',4],['detail',60],['b',32],['missing',40]] as const) {
+    assert.equal(canSplitSelection(t,id,f),false);
+    assert.equal(splitSelection(t,id,f).timeline,t);
+  }
+});
+
+test('moving an audio part keeps its source, trimming its start keeps the remaining samples in sync', () => {
+  const t = draft();
+  const trim = parseTimeline(editTimelineLayer(t,'sound','in',20));
+  assert.deepEqual(trim.audio[0],{...t.audio[0],start:30,inFrame:80});
+  const moved = parseTimeline(editTimelineLayer(trim,'sound','move',-200));
+  assert.deepEqual(moved.audio[0],{...t.audio[0],start:0,end:90,inFrame:80});
+  assert.deepEqual(layerDeltaLimits(moved,'sound','out'),{min:-89,max:0});
+  assert.equal(editTimelineLayer(moved,'sound','out',500),moved);
+  const single = parseTimeline(editTimelineLayer(moved,'sound','out',-500));
+  assert.equal(single.audio[0]!.end,1);
+  const end = editTimelineLayer(single,'sound','move',500);
+  assert.deepEqual(layerDeltaLimits(end,'sound','in'),{min:-80,max:0});
+  assert.deepEqual(parseTimeline(editTimelineLayer(end,'sound','in',-500)).audio[0],
+    {...t.audio[0],start:39,end:120,inFrame:0});
+});
+
+test('splitting a graphic keeps its animation phase and leaves every other layer alone', () => {
+  const t = draft();
+  const {timeline,selected} = splitSelection(t,'detail',32,()=> 'second');
+  assert.equal(selected,'second');
+  const next = parseTimeline(timeline);
+  assert.deepEqual(next.audio,t.audio);
+  assert.deepEqual(next.clips[0]!.overlays[0],t.clips[0]!.overlays[0]);
+  assert.deepEqual(next.clips[0]!.overlays.slice(1).map(o=>[o.id,o.start,o.end,o.enterFrames]),
+    [['detail',30,32,4],['second',32,60,2]]);
+  assert.deepEqual(removeTimelineLayer(next,selected).clips[0]!.overlays.map(o=>o.id),['art','detail']);
+});
+
+test('graphics dragged across cuts have one identity and project seamlessly onto both shots', () => {
+  const t = draft();
+  const moved = parseTimeline(editTimelineLayer(t,'detail','move',58));
+  assert.deepEqual(getTimelineLayers(moved).map(o=>[o.id,o.start,o.end]),[['art',0,90],['detail',88,118]]);
+  const view = projectTimelineLayers(moved);
+  assert.deepEqual(view.clips.map(c=>c.overlays.filter(o=>o.id==='detail').map(o=>[o.start,o.end,o.enterFrames])),
+    [[[88,90,4]],[[0,28,2]]]);
+  const only = removeTimelineLayer(moved,'art');
+  assert.ok(timelineAssetIds(only).includes(t.clips[0]!.overlays[0]!.assetId!));
+  assert.equal(setClips(only,[only.clips[0]!]).layers![0]!.end,90);
+  const split = parseTimeline(splitSelection(only,'detail',90,()=> 'tail').timeline);
+  assert.deepEqual(split.layers!.map(o=>[o.start,o.end,o.enterFrames]),[[88,90,4],[90,118,2]]);
+  const shifted = parseTimeline(editTimelineLayer(split,'tail','out',20));
+  assert.equal(shifted.layers![1]!.end,120);
+});
+
+test('splitting footage alone leaves unselected titles editable as single blocks', () => {
+  const t = draft();
+  const next = parseTimeline(splitSelection(t,'a',32,()=> 'right').timeline);
+  assert.deepEqual(next.clips.map(c=>[c.id,c.inFrame,c.outFrame]),[['a',10,42],['right',42,100],['b',2,32]]);
+  assert.deepEqual(getTimelineLayers(next),getTimelineLayers(t));
+  assert.deepEqual(next.audio,t.audio);
+  assert.equal(projectTimelineLayers(next).clips[1]!.overlays[1]!.enterFrames,2);
+});
+
+test('text style survives a split, invalid paint, font and timing data are rejected', () => {
+  const cue = {id:'title',kind:'text' as const,start:23,end:110,text:'Dénia',color:'#ffffff',y:980,
+    size:85,font:'mono' as const,background:'#cc0011',backgroundOpacity:0.6,outline:'#202020',outlineWidth:5};
+  const t = parseTimeline({...draft(),layers:[cue]});
+  const split = parseTimeline(splitSelection(t,'title',55,()=> 'tail').timeline);
+  assert.deepEqual(split.layers,[{...cue,end:55},{...cue,id:'tail',start:55}]);
+  for(const patch of [{id:'art'},{end:121},{font:'invalid'},{background:'url(x)'},{outline:'#fff'},
+    {outlineWidth:17},{backgroundOpacity:1.2}]) {
+    assert.throws(()=>parseTimeline({...t,layers:[{...cue,...patch}]}));
+  }
 });
 
 test('a swap retains layer IDs, edit length and volume unless the replacement runs short', () => {

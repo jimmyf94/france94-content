@@ -8,23 +8,30 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 const assetId = z.string().uuid();
 const name = z.string().max(512);
 const volume = z.number().min(0).max(1);
+const color = z.string().regex(/^#[a-fA-F0-9]{6}$/);
 const overlay = z.object({
   id, kind: z.enum(['graphic', 'text']), assetId: assetId.optional(),
   enterFrames: z.number().int().min(0).max(5).optional(),
   text: z.string().max(400), start: frame, end: frame,
-  color: z.string().regex(/^#[a-fA-F0-9]{6}$/), size: z.number().int().min(24).max(180),
+  color, size: z.number().int().min(24).max(180),
+  font: z.enum(['sans','serif','mono','condensed']).optional(),
+  background: color.optional(), backgroundOpacity: z.number().min(0).max(1).optional(),
+  outline: color.optional(), outlineWidth: z.number().int().min(0).max(16).optional(),
   y: z.number().int().min(0).max(1920),
 }).strict();
 const clip = z.object({
   id, assetId, name, kind: z.enum(['video','image']),
   inFrame: frame, outFrame: frame, sourceFrames: frame, volume,
-  overlays: z.array(overlay).max(12),
+  overlays: z.array(overlay).max(48),
 }).strict();
 const audio = z.object({
   id, assetId, name, start: frame, end: frame, inFrame: frame, sourceFrames: frame, volume,
 }).strict();
 const spec = z.object({
-  version: z.literal(1), clips: z.array(clip).min(1).max(40), audio: z.array(audio).max(12),
+  version: z.literal(1), clips: z.array(clip).min(1).max(40), audio: z.array(audio).max(48),
+  // A layer spanning a cut has a single identity and times on the Reel clock.
+  // Existing graphics attached to shots keep their relative timing.
+  layers: z.array(overlay).max(160).optional(),
 }).strict();
 export type TimelineClip = z.infer<typeof clip>;
 export type TimelineOverlay = z.infer<typeof overlay>;
@@ -34,6 +41,7 @@ export const clipFrames = (c: TimelineClip) => c.outFrame - c.inFrame;
 export const timelineFrames = (t: ReelTimeline) => t.clips.reduce((n, c) => n + clipFrames(c), 0);
 export const timelineAssetIds = (t: ReelTimeline) => [...new Set([
   ...t.clips.flatMap(c => [c.assetId, ...c.overlays.flatMap(o => o.assetId ? [o.assetId] : [])]),
+  ...(t.layers ?? []).flatMap(o => o.assetId ? [o.assetId] : []),
   ...t.audio.map(a => a.assetId),
 ])];
 export function parseTimeline(input: unknown): ReelTimeline {
@@ -50,17 +58,24 @@ export function parseTimeline(input: unknown): ReelTimeline {
   };
   const n = timelineFrames(t);
   if (n > MAX_TIMELINE_FRAMES) throw new Error('Keep your Reel under 2 minutes.');
+  const checkOverlay = (o: TimelineOverlay, limit: number) => {
+    checkId(o.id);
+    if (o.start >= o.end || o.end > limit) throw new Error('Title outside its shot or the Reel.');
+    if ((o.kind === 'graphic') !== !!o.assetId) throw new Error('Invalid graphic source.');
+    if (o.kind === 'text' && (!o.text.trim() || o.text.includes('\0') || o.text.split('\n').length > 8)) {
+      throw new Error('Enter between 1 and 8 lines of text.');
+    }
+  };
+  for (const o of t.layers ?? []) checkOverlay(o, n);
+  let start = 0;
   for (const c of t.clips) {
     checkId(c.id);
     if (clipFrames(c) <= 0 || c.outFrame > c.sourceFrames) throw new Error('Invalid shot duration.');
-    for (const o of c.overlays) {
-      checkId(o.id);
-      if (o.start >= o.end || o.end > clipFrames(c)) throw new Error('Title outside its shot.');
-      if ((o.kind === 'graphic') !== !!o.assetId) throw new Error('Invalid graphic source.');
-      if (o.kind === 'text' && (!o.text.trim() || o.text.includes('\0') || o.text.split('\n').length > 8)) {
-        throw new Error('Enter between 1 and 8 lines of text.');
-      }
-    }
+    for (const o of c.overlays) checkOverlay(o, clipFrames(c));
+    const end = start + clipFrames(c);
+    const crossing = t.layers?.filter(o => o.start < end && o.end > start).length ?? 0;
+    if (crossing + c.overlays.length > 48) throw new Error('Keep each shot to 48 title segments or fewer.');
+    start = end;
   }
   for (const a of t.audio) {
     checkId(a.id);
@@ -113,7 +128,9 @@ export function splitTimeline(t: ReelTimeline, frame: number, newId = (): string
 export function setClips(t: ReelTimeline, clips: TimelineClip[]): ReelTimeline {
   if (!clips.length) return t;
   const n = timelineFrames({ ...t, clips });
-  return { ...t, clips, audio: t.audio.filter(a => a.start < n).map(a => ({ ...a, end: Math.min(n, a.end) })) };
+  const fit = <T extends {start:number;end:number}>(items:T[]) =>
+    items.filter(a => a.start < n).map(a => a.end > n ? { ...a, end:n } : a);
+  return { ...t, clips, audio: fit(t.audio), ...(t.layers ? {layers:fit(t.layers)} : {}) };
 }
 
 export function trimTimeline(t: ReelTimeline, id: string, edge: 'in'|'out', delta: number): ReelTimeline {
@@ -137,4 +154,137 @@ export function replaceShot(t: ReelTimeline, id: string, source: TimelineSource)
     return { ...sliceClip(c,0,len), kind, assetId:source.assetId, name:source.name,
       sourceFrames:source.sourceFrames, inFrame:0, outFrame:len };
   }));
+}
+
+// Inspector, preview and tracks all use absolute frame numbers. Keep relative
+// storage for an attached layer until an edit takes it outside its shot.
+export function getTimelineLayers(t: ReelTimeline): TimelineOverlay[] {
+  let start = 0;
+  const layers: TimelineOverlay[] = [];
+  for (const clip of t.clips) {
+    for (const o of clip.overlays) {
+      layers.push({ ...o, start: start + o.start, end: start + o.end });
+    }
+    start += clipFrames(clip);
+  }
+  return t.layers?.length ? layers.concat(t.layers) : layers;
+}
+
+function advanceEntrance(o: TimelineOverlay, frames: number): TimelineOverlay {
+  return o.enterFrames === undefined ? o :
+    { ...o, enterFrames: Math.max(0, o.enterFrames - frames) };
+}
+
+// Render-only projection. A title spanning several shots remains a single
+// selection in storage. Never restart its entrance animation at a cut.
+export function projectTimelineLayers(t: ReelTimeline): ReelTimeline {
+  const {layers, ...rest} = t;
+  if (!layers?.length) return rest;
+  let start = 0;
+  const clips = t.clips.map(clip => {
+    const end = start + clipFrames(clip);
+    const extra = layers.flatMap(o => {
+      if (o.start >= end || o.end <= start) return [];
+      return [{
+        ...advanceEntrance(o, Math.max(0, start - o.start)),
+        start: Math.max(0, o.start - start), end: Math.min(o.end, end) - start,
+      }];
+    });
+    start = end;
+    return extra.length ? { ...clip, overlays: clip.overlays.concat(extra) } : clip;
+  });
+  return { ...rest, clips };
+}
+
+function replaceOverlay(t: ReelTimeline, key: string, parts: TimelineOverlay[]): ReelTimeline {
+  if (t.layers?.some(o => o.id === key)) {
+    return { ...t, layers: t.layers.flatMap(o => o.id === key ? parts : [o]) };
+  }
+  const i = t.clips.findIndex(c => c.overlays.some(o => o.id === key));
+  if (i < 0) return t;
+  const clip = t.clips[i]!;
+  const start = t.clips.slice(0,i).reduce((sum,c) => sum + clipFrames(c), 0);
+  const local = parts.every(o => o.start >= start && o.end <= start + clipFrames(clip));
+  const inside = local ? parts.map(o => ({...o, start:o.start-start, end:o.end-start})) : [];
+  const overlays = clip.overlays.flatMap(o => o.id === key ? inside : [o]);
+  const clips = t.clips.map(c => c === clip ? { ...c, overlays } : c);
+  return local ? { ...t, clips } : { ...t, clips, layers: [...(t.layers ?? []), ...parts] };
+}
+
+export function updateTimelineLayer(t: ReelTimeline, cue: TimelineOverlay): ReelTimeline {
+  return replaceOverlay(t, cue.id, [cue]);
+}
+
+export function removeTimelineLayer(t: ReelTimeline, key: string): ReelTimeline {
+  if (t.audio.some(a => a.id === key)) return { ...t, audio:t.audio.filter(a => a.id !== key) };
+  return replaceOverlay(t, key, []);
+}
+
+export type LayerAction = 'move' | 'in' | 'out';
+export function layerDeltaLimits(t: ReelTimeline, key: string, action: LayerAction) {
+  const a = t.audio.find(o => o.id === key);
+  const item = a ?? getTimelineLayers(t).find(o => o.id === key);
+  if (!item) return { min:0, max:0 };
+  const { start, end } = item;
+  const span = end - start;
+  const tail = timelineFrames(t) - end;
+  if (action === 'in') return { min: a ? -Math.min(a.inFrame,start) : -start, max:span-1 };
+  if (action === 'out') return { min:1-span, max:a ? Math.min(tail,a.sourceFrames-a.inFrame-span) : tail };
+  return { min:-start, max:tail };
+}
+
+export function editTimelineLayer(t: ReelTimeline, key: string, action: LayerAction, delta: number): ReelTimeline {
+  const {min,max} = layerDeltaLimits(t,key,action);
+  const d = clamp(Math.round(delta),min,max);
+  if (!d) return t;
+  const left = action === 'out' ? 0 : d;
+  const right = action === 'in' ? 0 : d;
+  const a = t.audio.find(o => o.id === key);
+  if (a) {
+    // Left trims slip the source by the same amount, so the sound that
+    // remains still plays on its original frame. Moving never slips audio.
+    const next = { ...a, start:a.start+left, end:a.end+right,
+      inFrame:a.inFrame+(action==='in' ? d : 0) };
+    return { ...t, audio:t.audio.map(o => o === a ? next : o) };
+  }
+  const o = getTimelineLayers(t).find(item => item.id === key);
+  if (!o) return t;
+  return updateTimelineLayer(t,{ ...o, start:o.start+left, end:o.end+right });
+}
+
+export function canSplitSelection(t: ReelTimeline, key: string, frame: number) {
+  const sound = t.audio.find(a => a.id === key);
+  if (sound) return sound.start < frame && frame < sound.end && t.audio.length < 48;
+  const title = getTimelineLayers(t).find(o => o.id === key);
+  if (title) return title.start < frame && frame < title.end;
+  const { item, start } = clipAt(t, frame);
+  return item.id === key && frame > start && frame < start + clipFrames(item) && t.clips.length < 40;
+}
+
+// Never fall back to a video cut if the playhead is outside the selection.
+export function splitSelection(t: ReelTimeline, key: string, frame: number, newId = (): string => crypto.randomUUID()) {
+  if (!canSplitSelection(t,key,frame)) return { timeline:t, selected:key };
+  const rightId = newId();
+  const a = t.audio.find(audio => audio.id === key);
+  if (a) {
+    const left = { ...a, end:frame };
+    const right = { ...a, id:rightId, start:frame, inFrame:a.inFrame+frame-a.start };
+    const audio = t.audio.flatMap(item => item === a ? [left,right] : [item]);
+    return { timeline:{ ...t, audio }, selected:rightId };
+  }
+  const o = getTimelineLayers(t).find(cue => cue.id === key);
+  if (o) {
+    const left = { ...o, end:frame };
+    const right = { ...advanceEntrance(o,frame-o.start), id:rightId, start:frame };
+    return { timeline:replaceOverlay(t,key,[left,right]), selected:rightId };
+  }
+  // Splitting footage alone must not split an unselected title. Keep all
+  // layers of this shot together in stacking order on the sequence clock.
+  const { item, start, index, local } = clipAt(t,frame);
+  const detached = item.overlays.map(cue => ({ ...cue, start:start+cue.start, end:start+cue.end }));
+  const bare = { ...item, overlays:[] };
+  const clips = [...t.clips.slice(0,index), sliceClip(bare,0,local),
+    sliceClip(bare,local,clipFrames(item),() => rightId), ...t.clips.slice(index+1)];
+  const timeline = detached.length ? { ...t, clips, layers:[...detached,...(t.layers ?? [])] } : { ...t, clips };
+  return { timeline, selected:rightId };
 }

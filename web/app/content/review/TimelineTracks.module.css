@@ -23,6 +23,7 @@
   margin-right: auto;
   font-weight: 500;
 }
+.hint { margin-left: 16px; }
 .tools button {
   min-width: 28px;
   height: 24px;
@@ -154,9 +155,9 @@
   background-repeat: repeat-x;
   overflow: hidden;
   touch-action: none;
-  cursor: grab;
 }
-.film:active { cursor: grabbing; }
+.shot .film:enabled, .item .block:enabled { cursor: grab; }
+.shot .film:enabled:active, .item[data-drag="true"] .block:enabled { cursor: grabbing; }
 .film > span {
   display: block;
   width: 100%;
@@ -214,20 +215,46 @@
 .row[data-track="audio"] { --ink: #9af4df; --fill: #12443e; --edge: #226e64; }
 .row .rail { color: var(--ink, var(--muted)); }
 .lane { position: relative; height: var(--lane-height); border-radius: 4px; background: var(--surface-2); }
-.block {
+.item, .ghost {
   position: absolute;
   inset-block: 0;
+  border-radius: 4px;
+}
+.item[data-selected="true"] { z-index: 1; }
+.item[data-drag="true"] { z-index: 2; }
+.ghost {
+  pointer-events: none;
+  border: 1px dashed var(--ink);
+  background-color: var(--fill);
+  opacity: .6;
+}
+.block {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  display: block;
+  touch-action: none;
+  padding-inline: 7px;
   text-align: left;
   background-color: var(--fill);
-  border-radius: 4px;
+  border-radius: inherit;
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--edge);
   font-weight: 500;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
-  text-indent: 7px;
 }
+.item[data-small="true"] .block { padding-inline: 0; }
+.item[data-small="false"][data-selected="true"] .block { padding-inline: 15px; }
+.item[data-drag="true"] .block { box-shadow: inset 0 0 0 2px var(--ink), 0 2px 6px #000b; }
+.item .handle { background-color: var(--ink); }
+.item .handle::after { height: 55%; background-color: var(--fill); }
+.item .handle:hover, .item .handle:active { background-color: white; }
+.item[data-small="true"] .handle[data-edge="in"] { right: 100%; }
+.item[data-small="true"] .handle[data-edge="out"] { left: 100%; }
+/* Give short clips at frame zero room for a handle over the sticky rail. */
+.item[data-head="true"][data-selected="true"] { z-index: 7; }
 .block:hover { filter: brightness(1.25); }
 .block[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px var(--ink); }
 .tracks :focus-visible { outline: 2px solid white; outline-offset: -2px; }
@@ -236,7 +263,13 @@
   .viewport { max-height: 155px; }
   .film > span { font-size: 10px; }
 }
+@media (max-width: 540px) {
+  .hint { display: none; }
+}
 @media (pointer: coarse) {
+  .tracks { --lane-height: 30px; }
   .tools button { min-width: 38px; height: 30px; }
   .handle::before { content: ''; position: absolute; inset: 0 -4px; }
+  .item[data-small="true"] .handle[data-edge="in"]::before { right: 0; left: -9px; }
+  .item[data-small="true"] .handle[data-edge="out"]::before { left: 0; right: -9px; }
 }

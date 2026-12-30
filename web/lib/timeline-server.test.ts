@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import ffmpegStatic from 'ffmpeg-static';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { NextRequest } from 'next/server';
+import { splitSelection } from '@fr94/reel-timeline';
 
 import { GET, PATCH } from '../app/api/content-review/candidates/[id]/timeline/route';
 import { GET as search } from '../app/api/content-review/candidates/[id]/timeline/assets/route';
@@ -75,6 +76,8 @@ test('source validation checks image and audio type as well as authoritative fil
     start: 0, end: 120,
   });
   assert.throws(() => validateTimelineAssets(t, map), /unavailable/);
+  t.layers = t.clips[0].overlays.splice(0);
+  assert.throws(() => validateTimelineAssets(t, map), /unavailable/);
   map.set(png.assetId, video);
   assert.throws(() => validateTimelineAssets(t, map), /wrong type/);
   map.set(png.assetId, png);
@@ -134,7 +137,7 @@ function request(body?: object, method = body ? 'PATCH' : 'GET', path = '/timeli
   });
 }
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, extraSources: (typeof v)[] = []) {
   Object.assign(process.env, {
     NEXT_PUBLIC_SUPABASE_URL: 'https://db.invalid', NEXT_PUBLIC_SUPABASE_ANON_KEY: 'test',
     SUPABASE_URL: 'https://db.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test', ALLOWED_EMAILS: 'test@example.invalid',
@@ -160,7 +163,7 @@ function fixture(t: TestContext) {
     calls.push({ path, query, method, body });
     if (host === 'api.github.com') return new Response(null, { status: 204 });
     if (path === '/rest/v1/post_candidates') return Response.json([{ ...row, ...body }]);
-    if (path === '/rest/v1/content_assets') return Response.json([v]);
+    if (path === '/rest/v1/content_assets') return Response.json([v, ...extraSources]);
     if (path === '/rest/v1/production_jobs') return Response.json([job]);
     throw new Error('Unexpected request');
   });
@@ -207,6 +210,26 @@ test('a save compares the current revision, keeps original sources, and invalida
   assert.equal(clear.path, '/rest/v1/production_jobs');
   assert.ok(clear.query.get('or')?.includes(timelineRevision));
   assert.equal(clear.body.output_video_url, null);
+});
+
+test('saving and reopening a Reel retains the styled title across cuts and both audio parts', async t => {
+  const sound = { ...v, id: randomUUID(), mime_type:'audio/mp4', original_filename:'Sound.m4a' };
+  const { row, timeline, timelineRevision } = fixture(t,[sound]);
+  const edit = splitSelection(timeline,timeline.clips[0].id,90).timeline;
+  edit.layers = [{ id:'title', kind:'text', text:'Étape 1', start:63, end:127,
+    y:980, size:72, font:'serif', color:'#ffffee', outline:'#111111', outlineWidth:3,
+    background:'#112244', backgroundOpacity:0.65 }];
+  edit.audio = [{ id:'sound', assetId:sound.id, name:'Sound', sourceFrames:245,
+    start:0, end:210, inFrame:30, volume:0.8 }];
+  const cut = splitSelection(edit,'sound',121).timeline;
+  const result = await PATCH(request({timeline:cut,timelineRevision}),ctx);
+  assert.equal(result.status,200);
+  const saved = await result.json();
+  Object.assign(row,saved.candidate);
+  const reopened = await (await GET(request(),ctx)).json();
+  assert.deepEqual(reopened.timeline,cut);
+  assert.deepEqual(reopened.timelineOriginal,timeline);
+  assert.equal(reopened.timelineRevision,saved.timelineRevision);
 });
 
 test('rendering queues the exact saved cut and refuses stale downloads or output from older workers', async t => {

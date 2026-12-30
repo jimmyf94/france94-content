@@ -1,29 +1,11 @@
 'use client';
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { clipAt, clipFrames, timelineFrames, TIMELINE_FPS as FPS, type ReelTimeline, type TimelineOverlay } from '@fr94/reel-timeline';
+import { clipAt, clipFrames, timelineFrames, TIMELINE_FPS as FPS, type ReelTimeline } from '@fr94/reel-timeline';
 import css from './TimelineEditor.module.css';
+import { Caption } from './TimelineText';
 
 export const previewUrl = (id: string) => '/api/content-assets/' + encodeURIComponent(id) + '/preview';
-
-function Caption({ cue }: {cue: TimelineOverlay}) {
-  const block = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const el = block.current;
-    if (!el) return;
-    const resize = () => {
-      const area = el.parentElement?.clientWidth || 1;
-      el.style.fontSize = cue.size * area / 1080 + 'px';
-      const ratio = Math.min(1, area * 920 / 1080 / Math.max(el.scrollWidth, 1));
-      el.style.fontSize = cue.size * ratio * area / 1080 + 'px';
-    };
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(el.parentElement!);
-    return () => observer.disconnect();
-  }, [cue]);
-  return <div ref={block} className={css.caption} style={{ color:cue.color,top:cue.y / 19.2 + '%' }}>{cue.text}</div>;
-}
 
 function Media({ file, active, play, frame, volume, audio, onError, onReady }: {
   file:string; active:boolean; play:boolean; frame:number; volume:number; audio?:boolean;
@@ -108,7 +90,7 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
       const visible = i===0 && local>=o.start && local<o.end;
       const offset = Math.max(0, (o.enterFrames ?? 0) - (local-o.start)) * 4.73;
       return o.kind==='graphic' && o.assetId
-        ? <img key={o.id} style={{visibility:visible?'visible':'hidden',
+        ? <img key={clip.id+':'+o.id} style={{visibility:visible?'visible':'hidden',
           transform:visible && offset ? 'translateY('+offset/19.2+'%)' : undefined}} src={previewUrl(o.assetId)} alt=""
             onError={()=>{ if(!i) onError('A graphic could not load. Check your connection.'); }}/>
         : visible ? <Caption key={o.id} cue={o} /> : null;

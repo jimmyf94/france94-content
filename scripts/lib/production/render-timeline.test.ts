@@ -115,6 +115,63 @@ test('graphic entrance uses shot-local, inclusive start and exclusive end frames
   });
 });
 
+test('a free title spans the cut with its face, translucent background and outline intact', async () => {
+  await withTempDir('reel-styled-title-', async dir => {
+    const id = randomUUID();
+    const shot = { ...clip(id, 0, 4), kind: 'image' as const };
+    const title = { kind: 'text' as const, text: 'III Dénia', start: 2, end: 6,
+      size: 128, color: '#ffffff', background: '#ff0000', outline: '#00ff00' };
+    const result = await renderTimeline({
+      timeline: { version: 1, audio: [], clips: [
+        { ...shot, id: randomUUID() }, shot,
+      ], layers: [
+        { ...title, id: 'contrast', y: 240, text: 'Été & <test>', backgroundOpacity: 0.5, outlineWidth: 12 },
+        ...(['sans', 'condensed', 'serif', 'mono'] as const).map((font, i) => ({
+          ...title, id: font, font, y: 540 + i * 360, backgroundOpacity: 0, outlineWidth: 0,
+        })),
+      ] },
+      loadAsset: () => sharp({ create: { width: 54, height: 96, channels: 4, background: '#000000' } }).png().toBuffer(),
+    });
+    const dest = path.join(dir, 'styled.mp4');
+    await writeFile(dest, result.mp4);
+    const pixels = ffmpeg('-i', dest, '-an', '-vf', 'scale=360:640', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-');
+    const line = 360 * 3, frame = line * 640;
+    assert.equal(pixels.length, 8 * frame);
+    for (let n = 0; n < 8; n++) {
+      const start = n * frame;
+      let box = 0, border = 0, ink = 0;
+      for (let i = start; i < start + 140 * line; i += 3) {
+        const [r, g, b] = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        if (r > 85 && r < 175 && g < 30 && b < 30) box++;
+        if (g > 160 && r < 75 && b < 75) border++;
+        if (Math.min(r, g, b) > 200) ink++;
+      }
+      if (n < 2 || n >= 6) assert.equal(box + border + ink, 0);
+      else assert.ok(box > 1000 && border > 300 && ink > 300, 'missing style on frame ' + n);
+    }
+    // Compare the same glyphs in four fonts on the same frame. Width zero
+    // and opacity zero must not paint an outline or background.
+    const faces = [180, 300, 420, 540].map(y => {
+      let left = 360, right = 0, area = 0;
+      for (let j = y - 40; j < y + 40; j++) {
+        for (let x = 0; x < 360; x++) {
+          const i = 3 * frame + j * line + x * 3;
+          assert.ok(Math.abs(pixels[i] - pixels[i + 1]) < 45);
+          if (pixels[i] > 170) {
+            left = Math.min(left, x);
+            right = Math.max(right, x);
+            area++;
+          }
+        }
+      }
+      assert.ok(area > 300);
+      return { area, width: right - left + 1 };
+    });
+    assert.ok(Math.abs(faces[1].width / faces[0].width - 0.75) < 0.04);
+    assert.equal(new Set(faces.map(f => f.width + '-' + Math.round(f.area / 100))).size, 4);
+  });
+});
+
 test('a 30 fps trim keeps the last visible frame of a 24 fps camera source without audio', async () => {
   await withTempDir('reel-24fps-test-', async dir => {
     const mp4 = path.join(dir, 'silent.mp4');

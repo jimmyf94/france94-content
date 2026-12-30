@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { MAX_TIMELINE_FRAMES, TIMELINE_FPS, timelineAssetIds, type ReelTimeline } from '@fr94/reel-timeline';
+import { getTimelineLayers, MAX_TIMELINE_FRAMES, TIMELINE_FPS, timelineAssetIds, type ReelTimeline } from '@fr94/reel-timeline';
 
 export type TimelineAsset = {
   assetId: string;
@@ -68,9 +68,9 @@ export function validateTimelineAssets(timeline: ReelTimeline, assets: Map<strin
   };
   for (const clip of timeline.clips) {
     check(clip.assetId, clip.kind, clip.sourceFrames, clip.outFrame);
-    for (const overlay of clip.overlays) {
-      if (overlay.kind === 'graphic') check(overlay.assetId!, 'image');
-    }
+  }
+  for (const overlay of getTimelineLayers(timeline)) {
+    if (overlay.kind === 'graphic') check(overlay.assetId!, 'image');
   }
   for (const audio of timeline.audio) {
     check(audio.assetId, 'audio', audio.sourceFrames, audio.inFrame + audio.end - audio.start);
