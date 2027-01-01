@@ -7,7 +7,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { NextRequest } from 'next/server';
 import { copySelection, pasteSelection } from '@fr94/reel-clipboard';
 import { DEFAULT_GRADIENT } from '@fr94/reel-gradient';
-import { splitSelection } from '@fr94/reel-timeline';
+import { baseSequenceKey, splitSelection } from '@fr94/reel-timeline';
 
 import { GET, PATCH } from '../app/api/content-review/candidates/[id]/timeline/route';
 import { GET as search } from '../app/api/content-review/candidates/[id]/timeline/assets/route';
@@ -217,6 +217,32 @@ test('editor boots with one matching export, and signs only current media in a s
 test('the editor can use the original when an optional preview lookup fails or stalls', async () => {
   assert.equal(await withDeadline(Promise.reject(new Error('unavailable')), 'original'), 'original');
   assert.equal(await withDeadline(new Promise<string>(()=>{}), 'original', 5), 'original');
+});
+
+test('a continuous video preview follows exact trims but keeps overlay and appearance edits live', async t=>{
+  const {timeline,calls}=fixture(t);
+  timeline.clips=[0,24,48].map(start=>({...timeline.clips[0],id:'cut-'+start,
+    volume:0,inFrame:start,outFrame:start+24}));
+  const state=await (await GET(request(),ctx)).json();
+  const base=state.assets.base;
+  assert.equal(base.key,baseSequenceKey(timeline));
+  assert.match(base.url,/reel-base\/v1\/.*\.mp4\?token=test$/);
+  assert.equal(calls.filter(c=>c.path.includes('/object/sign/')).length,1);
+  const changed=structuredClone(timeline);
+  changed.clips[0].transform={x:275,y:650,fit:'cover',scale:1.75,opacity:0.4};
+  changed.clips[1].overlays=[{id:'title',kind:'text',text:'Titre',start:2,end:15,y:980,size:72,color:'#ffffee'}];
+  assert.equal(baseSequenceKey(changed),base.key);
+  changed.clips.reverse();
+  assert.notEqual(baseSequenceKey(changed),base.key);
+  changed.clips.reverse();
+  changed.clips[1].inFrame++;
+  assert.notEqual(baseSequenceKey(changed),base.key);
+  changed.clips[1].inFrame--;
+  changed.clips[1].volume=0.25;
+  assert.equal(baseSequenceKey(changed),null);
+  changed.clips[1].volume=0;
+  changed.clips[0].transform!.fit='contain';
+  assert.equal(baseSequenceKey(changed),null);
 });
 
 test('a save compares the current revision, keeps original sources, and invalidates the old export', async t => {

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
 import { probeVideo } from './video-preprocess.js';
 import { PREVIEW_PREFIX, previewObjectPath } from './reel-preview-path.js';
-import { parseTimeline, timelineAssetIds } from './reel-timeline.js';
+import { parseTimeline, timelineAssetIds, timelineFrames, type ReelTimeline } from './reel-timeline.js';
 
 const MiB = 1024 * 1024;
 export const MAX_SOURCE_BYTES = 256 * MiB;
@@ -23,14 +23,14 @@ export type PreviewTarget = {
 
 // The drafts are already ordered most recently edited first. Repeated cuts
 // and overlays of the same original share one complete, seekable proxy.
-export function sourceIds(rows: { reel_instructions?: { timeline?: unknown } | null }[]) {
-  const ids = new Set<string>();
+export function draftTimelines(rows: { reel_instructions?: { timeline?: unknown } | null }[]) {
+  const timelines: ReelTimeline[] = [];
   for (const row of rows) {
     try {
-      for (const id of timelineAssetIds(parseTimeline(row.reel_instructions?.timeline))) ids.add(id);
+      timelines.push(parseTimeline(row.reel_instructions?.timeline));
     } catch { /* A legacy or damaged draft must not block other previews. */ }
   }
-  return [...ids];
+  return timelines;
 }
 
 export function missingPreviews(ids: string[], assets: Source[], existing: Set<string>) {
@@ -66,6 +66,33 @@ export async function encodePoster(preview: string) {
     '-q:v', '5', '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1'], { timeout: 15_000, encoding: 'buffer' });
   if (!stdout.length) throw new Error('Empty poster');
   return stdout;
+}
+
+// Inputs are normalized CFR 30 fps proxies. Trimming decoded frames avoids
+// rounding short cuts to the nearest keyframe, including repeated sources.
+export async function encodeBasePreview(timeline: ReelTimeline, files: Map<string, string>, dir: string) {
+  const output = join(dir, 'base.mp4');
+  const args = ['-v', 'error', '-nostdin', '-filter_complex_threads', '2'];
+  const filters = timeline.clips.map((clip, i) => {
+    const file = files.get(clip.assetId);
+    if (!file) throw new Error('Missing input');
+    args.push('-protocol_whitelist', 'file', '-threads', '1', '-an', '-i', file);
+    return '[' + i + ':v]trim=start_frame=' + clip.inFrame + ':end_frame=' + clip.outFrame +
+      ',setpts=PTS-STARTPTS,scale=540:960:force_original_aspect_ratio=increase,crop=540:960,setsar=1[v' + i + ']';
+  });
+  const concat = timeline.clips.map((_, i) => '[v' + i + ']').join('') +
+    'concat=n=' + timeline.clips.length + ':v=1:a=0,setpts=N/(30*TB)[out]';
+  await run(bin, [...args, '-filter_complex', [...filters, concat].join(';'), '-map', '[out]',
+    '-an', '-map_metadata', '-1', '-map_chapters', '-1', '-threads', '2', '-r', '30',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '22',
+    '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709', '-g', '15', '-bf', '0',
+    '-maxrate', '1400k', '-bufsize', '2800k', '-movflags', '+faststart', '-fs', String(MAX_PREVIEW_BYTES), output],
+    { timeout: 100_000, killSignal: 'SIGKILL' });
+  const probe = await probeVideo(output);
+  const stream = (probe.raw.streams as { nb_frames?: string }[])[0];
+  if (probe.hasAudio || Number(stream?.nb_frames) !== timelineFrames(timeline) ||
+      (await stat(output)).size >= MAX_PREVIEW_BYTES) throw new Error('Incomplete base preview');
+  return output;
 }
 
 type Stream = {

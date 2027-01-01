@@ -5,8 +5,9 @@ import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import ffmpegStatic from 'ffmpeg-static';
-import { PREVIEW_BUCKET, PREVIEW_PREFIX, previewObjectPath } from './reel-preview-path.js';
-import { MAX_PER_RUN, MAX_SOURCE_BYTES, encodePoster, encodePreview, missingPreviews, sourceIds, type Source } from './reel-preview.js';
+import { PREVIEW_BUCKET, PREVIEW_PREFIX, basePreviewPath, previewObjectPath } from './reel-preview-path.js';
+import { MAX_PER_RUN, MAX_SOURCE_BYTES, draftTimelines, encodeBasePreview, encodePoster, encodePreview, missingPreviews, type Source } from './reel-preview.js';
+import { timelineAssetIds, type ReelTimeline } from './reel-timeline.js';
 import { probeVideo, withTempDir } from './video-preprocess.js';
 
 const source = (): Source => ({
@@ -47,7 +48,7 @@ test('draft order wins over database order, ignoring invalid timelines and repea
       inFrame: 0, sourceFrames: 30, volume: 1 }],
   };
   const draft = { reel_instructions: { timeline } };
-  const ids = sourceIds([{}, draft, { reel_instructions: { timeline: {} } }, draft]);
+  const ids = [...new Set(draftTimelines([{}, draft, { reel_instructions: { timeline: {} } }, draft]).flatMap(timelineAssetIds))];
   assert.deepEqual(ids, assets.map(a => a.id));
   const targets = missingPreviews(ids, [...assets].reverse(), new Set());
   assert.deepEqual(targets.map(t => t.source.id), ids);
@@ -84,6 +85,44 @@ async function fastStart(path: string) {
   const bytes = await readFile(path);
   assert.ok(bytes.indexOf('moov') > 0 && bytes.indexOf('moov') < bytes.indexOf('mdat'));
 }
+
+const rapidCut = (assetId: string): ReelTimeline => ({
+  version: 1, audio: [], clips: [[14, 17], [0, 1], [20, 25]].map(([inFrame, outFrame], i) => ({
+    id: 'shot-' + i, assetId, name: '', kind: 'video', volume: 0,
+    sourceFrames: 30, inFrame, outFrame, overlays: [],
+  })),
+});
+
+test('continuous preview key includes cut timing and proxies, excludes live transforms', () => {
+  const asset = source(), t = rapidCut(asset.id), paths = { [asset.id]: previewObjectPath(asset)! };
+  const key = basePreviewPath(t, paths);
+  assert.match(key!, /^reel-base\/v1\/[a-f0-9]{64}\.mp4$/);
+  assert.equal(basePreviewPath(t, {}), null);
+  assert.equal(basePreviewPath(t, { [asset.id]: PREVIEW_PREFIX + '/layer.webm' }), null);
+  t.clips[0].transform = { x: 32, y: 120, scale: 2, opacity: 0.4 };
+  t.clips[0].id = 'replaced';
+  assert.equal(basePreviewPath(t, paths), key);
+  t.clips[0].inFrame++;
+  assert.notEqual(basePreviewPath(t, paths), key);
+  t.clips[0].transform.fit = 'contain';
+  assert.equal(basePreviewPath(t, paths), null);
+  t.clips[0].transform.fit = 'cover';
+  t.clips[0].volume = 1;
+  assert.equal(basePreviewPath(t, paths), null);
+});
+
+test('continuous preview preserves exact frame windows and order on repeated sources without audio', () =>
+  withTempDir('reel-base-', async dir => {
+    const asset = source(), input = join(dir, 'input.mp4');
+    ff('-f', 'lavfi', '-i', "color=black:s=320x180:r=30:d=1,geq=lum='if(lt(N,15),20,220)':cb=128:cr=128",
+      '-f', 'lavfi', '-i', 'sine=d=1', '-c:v', 'libx264', '-c:a', 'aac', input);
+    const output = await encodeBasePreview(rapidCut(asset.id), new Map([[asset.id, input]]), dir);
+    const probe = await probeVideo(output);
+    assert.deepEqual([probe.width, probe.height, probe.hasAudio], [540, 960, false]);
+    const frames = ff('-i', output, '-vf', 'scale=1:1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1');
+    assert.deepEqual(Array.from(frames, x => Number(x > 128)), [0, 1, 1, 0, 1, 1, 1, 1, 1]);
+    await fastStart(output);
+  }));
 
 test('portrait MOV becomes 540x960 AVC + AAC with front-loaded index and 0.5s seek points', () =>
   withTempDir('reel-preview-', async dir => {

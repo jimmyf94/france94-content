@@ -3,7 +3,7 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useTimelinePosters } from './useTimelinePosters';
-import { clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, setClips,
+import { baseSequenceKey, clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, setClips,
   canSplitSelection, editTimelineLayer, getTimelineLayers, projectTimelineLayers,
   removeTimelineLayer, splitSelection, timelineFrames, trimTimeline, updateTimelineLayer, type LayerAction,
   type ReelTimeline, type TimelineAudio, type TimelineClip, type TimelineOverlay, type TimelineSource,
@@ -144,13 +144,16 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const original=useMemo(()=>JSON.stringify(t)===JSON.stringify(saved.timelineOriginal),[t,saved.timelineOriginal]);
   const [assets,setAssets]=useState(snapshot.assets);
   const posters=useTimelinePosters(t.clips,assets?.posters);
+  const sequenceKey=useMemo(()=>baseSequenceKey(current),[current]);
   // A new import can open before its private proxy exists. Pick up completed
   // files without reloading the document or overwriting local edits.
   useEffect(()=>{
     if(offline||!saved.timelineRevision)return;
     const ids=new Set(saved.timeline.clips.filter(c=>c.kind==='video').map(c=>c.assetId));
     for(const o of getTimelineLayers(saved.timeline))if(o.video&&o.assetId)ids.add(o.assetId);
-    if([...ids].every(key=>assets?.media[key]))return;
+    const base=baseSequenceKey(saved.timeline);
+    const needsBase=base && assets?.base?.key!==base;
+    if(!needsBase && [...ids].every(key=>assets?.media[key]))return;
     const abort=new AbortController();
     let timer:number, attempts=0;
     const refresh=async()=>{
@@ -158,8 +161,9 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         try {
           const next=await request<PlaybackAssets>(api(id)+'/timeline?previews=1','GET',undefined,abort.signal);
           if(abort.signal.aborted)return;
-          if([...ids].some(key=>next.media[key]&&!assets?.media[key])){
-            setAssets(old=>({media:{...next.media,...old?.media},posters:{...next.posters,...old?.posters}}));
+          if((needsBase && next.base?.key===base)||[...ids].some(key=>next.media[key]&&!assets?.media[key])){
+            setAssets(old=>({media:{...next.media,...old?.media},posters:{...next.posters,...old?.posters},
+              base:next.base??old?.base}));
             return;
           }
         }catch{/* Original sources are still available. */}
@@ -474,6 +478,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       <main className={css.stage}>
         <div className={css.picture}>
           <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}
+            baseUrl={assets?.base && sequenceKey===assets.base.key?assets.base.url:undefined}
             renderedUrl={drag?undefined:renderedUrl} sources={assets?.media} poster={posters.get(cursor.item.assetId)}
             selectedId={picker||busy?'':selected} onBoxResize={resizeBox} onTransform={transform}/>
         </div>

@@ -1,17 +1,20 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { TIMELINE_FPS as FPS } from '@fr94/reel-timeline';
 import css from './TimelineEditor.module.css';
 
 // Let the exported video own its media clock including audio, network stalls,
 // scrubbing and the end of playback. Never seek it in response to its own ticks.
-export function RenderedPreview({url,playing,muted,frame,frames,onFrame,onPause,onFail,onError,poster}:{
+export function RenderedPreview({url,playing,muted,frame,frames,onFrame,onPause,onFail,onError,poster,style,onBuffer}:{
+  style?:CSSProperties;
+  onBuffer?:(waiting:boolean)=>void;
   url:string; playing:boolean; muted:boolean; frame:number; frames:number; poster?:string;
   onFrame:(frame:number)=>void; onPause:()=>void; onFail:()=>void; onError:(message:string)=>void;
 }){
   const node=useRef<HTMLVideoElement>(null);
   const [pending,setPending]=useState(true);
+  useLayoutEffect(()=>{onBuffer?.(pending);},[pending,onBuffer]);
   const time=useRef(frame);
   time.current=frame;
   useLayoutEffect(()=>{
@@ -50,7 +53,7 @@ export function RenderedPreview({url,playing,muted,frame,frames,onFrame,onPause,
     return ()=>{live=false;cancelAnimationFrame(handle);el.pause();};
   },[playing,frames,onFrame,onFail,onError]);
   return <>
-    <video ref={node} muted={muted} playsInline preload="auto" poster={poster}
+    <video ref={node} muted={muted} playsInline preload="auto" poster={poster} style={style}
       onLoadedMetadata={e=>{if(time.current>0)e.currentTarget.currentTime=time.current/FPS;}}
       onWaiting={()=>setPending(true)} onPlaying={()=>setPending(false)} onCanPlay={()=>setPending(false)}
       onLoadedData={()=>setPending(false)} onSeeked={()=>setPending(false)}

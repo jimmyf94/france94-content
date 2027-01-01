@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
+import { baseSequenceKey, type ReelTimeline } from './reel-timeline.js';
 
 export const PREVIEW_BUCKET = 'asset-thumbnails';
 export const PREVIEW_PREFIX = 'reel-preview/v1';
+export const BASE_PREVIEW_PREFIX = 'reel-base/v1';
 
 type PreviewSource = { id: string; mime_type: string; checksum?: string | null; drive_file_id: string };
 
@@ -17,4 +19,18 @@ export function previewObjectPath(asset: PreviewSource): string | null {
   const source = asset.checksum?.trim() || asset.drive_file_id.trim();
   const version = createHash('sha256').update(source).digest('hex').slice(0, 16);
   return PREVIEW_PREFIX + '/' + asset.id.toLowerCase() + '-' + version + '.' + ext;
+}
+
+// Only the ordered cut is baked into the base. Styling and overlay edits
+// must reuse it, while retiming even a single frame must invalidate it.
+export function basePreviewPath(timeline: ReelTimeline, paths: Record<string, string>): string | null {
+  if (!baseSequenceKey(timeline)) return null;
+  const cuts = [];
+  for (const clip of timeline.clips) {
+    const path = paths[clip.assetId];
+    if (!path?.startsWith(PREVIEW_PREFIX + '/') || !path.endsWith('.mp4')) return null;
+    cuts.push([path, clip.inFrame, clip.outFrame]);
+  }
+  const digest = createHash('sha256').update(JSON.stringify(cuts)).digest('hex');
+  return BASE_PREVIEW_PREFIX + '/' + digest + '.mp4';
 }

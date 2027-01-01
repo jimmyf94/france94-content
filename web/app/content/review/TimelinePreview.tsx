@@ -104,7 +104,7 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady, med
 }
 
 type PreviewProps = {
-  sources?:Record<string,string>; renderedUrl?:string; poster?:string;
+  sources?:Record<string,string>; renderedUrl?:string; poster?:string; baseUrl?:string;
   timeline: ReelTimeline; frame: number; playing: boolean; onFrame: (frame:number)=>void;
   onPause:()=>void; onError:(message:string)=>void; muted:boolean;
   selectedId:string; onBoxResize:ResizeBox; onTransform:TransformChange;
@@ -128,8 +128,15 @@ export function TimelinePreview(props:PreviewProps) {
   </div>;
 }
 
-function LivePreview({ timeline, frame, playing, onFrame, onPause, onError, muted, selectedId, onBoxResize, onTransform, sources, poster }:PreviewProps) {
+function LivePreview({ timeline, frame, playing, onFrame, onPause, onError, muted, selectedId, onBoxResize, onTransform, sources, poster, baseUrl }:PreviewProps) {
   const { item, index, local } = clipAt(timeline, frame);
+  const [failedBase,setFailedBase]=useState<string>();
+  const [waitingForBase,setWaitingForBase]=useState(true);
+  const failBase=useCallback(()=>setFailedBase(baseUrl),[baseUrl]);
+  // Don't swap the clock halfway through a pass if an import just finished.
+  const startedWith=useRef(baseUrl);
+  if(!playing)startedWith.current=baseUrl;
+  const base=baseUrl!==failedBase&&baseUrl===startedWith.current?baseUrl:undefined;
   const [media,setMedia]=useState<Record<string,number>>({});
   const setReady=useCallback<Ready>((id,ready,ratio)=>{
     const value=ready?(ratio||9/16):0;
@@ -154,11 +161,11 @@ function LivePreview({ timeline, frame, playing, onFrame, onPause, onError, mute
   const active=[...videos.values()].filter(v=>v.elapsed>=0);
   const selectedVideo=active.find(({cue})=>cue.id===selectedId)?.cue;
   const shotKey=item.id+item.assetId;
-  const buffering = (item.kind==='video' && !media[shotKey]) || active.some(({cue})=>!media[cue.id+cue.assetId]);
-  const blocked = buffering || captions.pending;
-  const lookahead=playing && !blocked && clipFrames(item)-local<=FPS*2 ? 2 : 1;
+  const buffering = (!base && item.kind==='video' && !media[shotKey]) || active.some(({cue})=>!media[cue.id+cue.assetId]);
+  const blocked = buffering || captions.pending || (!!base&&waitingForBase);
+  const lookahead=playing && clipFrames(item)-local<=FPS*2 ? 2 : 1;
   useEffect(() => {
-    if (!playing || blocked) return;
+    if (!playing || blocked || base) return;
     const initial = now.current, started = performance.now();
     let timer:number;
     function tick(timestamp:number) {
@@ -169,9 +176,12 @@ function LivePreview({ timeline, frame, playing, onFrame, onPause, onError, mute
     }
     timer = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(timer);
-  },[playing,blocked,length,onFrame,onPause]);
+  },[playing,blocked,length,onFrame,onPause,base]);
   return <>
-    {timeline.clips.slice(index,index+lookahead).map((clip,i) => clip.kind==='image'
+    {base?<RenderedPreview url={base} key={base} playing={playing&&!buffering&&!captions.pending}
+      frame={frame} frames={length} muted onFrame={onFrame} onPause={onPause} onFail={failBase}
+      onBuffer={setWaitingForBase} onError={onError} style={mediaStyle(item.transform)} poster={poster}/>
+      :timeline.clips.slice(index,index+lookahead).map((clip,i) => clip.kind==='image'
       ? <img key={clip.id+clip.assetId} src={previewUrl(clip.assetId)} alt="" style={{...mediaStyle(clip.transform),visibility:i?'hidden':'visible'}}
           onLoad={e=>setReady(clip.id+clip.assetId,true,e.currentTarget.naturalWidth/e.currentTarget.naturalHeight)}
           onError={() => { if (!i) onError('Could not load this image.'); }}/>

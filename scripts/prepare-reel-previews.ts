@@ -9,8 +9,21 @@ import { pathToFileURL } from 'node:url';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { drive_v3 } from 'googleapis';
 import { getDriveClient } from './lib/google-drive-auth.js';
-import { PREVIEW_BUCKET, PREVIEW_PREFIX } from './lib/reel-preview-path.js';
-import { MAX_SOURCE_BYTES, encodePoster, encodePreview, missingPreviews, sourceIds, type Source } from './lib/reel-preview.js';
+import { BASE_PREVIEW_PREFIX, PREVIEW_BUCKET, PREVIEW_PREFIX, basePreviewPath, previewObjectPath } from './lib/reel-preview-path.js';
+import { MAX_SOURCE_BYTES, draftTimelines, encodeBasePreview, encodePoster, encodePreview, missingPreviews, type Source } from './lib/reel-preview.js';
+import { timelineAssetIds } from './lib/reel-timeline.js';
+
+async function filenames(db: SupabaseClient, prefix: string) {
+  const existing = new Set<string>();
+  const store = db.storage.from(PREVIEW_BUCKET);
+  for (let offset = 0; ; offset += 100) {
+    const { data, error } = await store.list(prefix,
+      { offset, limit: 100, sortBy: { column: 'name', order: 'asc' } });
+    if (error || !data) throw new Error('Could not check existing previews');
+    for (const item of data) existing.add(item.name);
+    if (data.length < 100) return existing;
+  }
+}
 
 export async function planPreviews(db: SupabaseClient) {
   const bucket = await db.storage.getBucket(PREVIEW_BUCKET);
@@ -20,8 +33,8 @@ export async function planPreviews(db: SupabaseClient) {
     .not('reel_instructions->timeline', 'is', null)
     .order('updated_at', { ascending: false }).limit(32);
   if (drafts.error) throw drafts.error;
-  const ids = sourceIds(drafts.data ?? []);
-  if (!ids.length) return [];
+  const timelines = draftTimelines(drafts.data ?? []);
+  const ids = [...new Set(timelines.flatMap(timelineAssetIds))];
   const assets: Source[] = [];
   for (let i = 0; i < ids.length; i += 60) {
     const result = await db.from('content_assets')
@@ -33,16 +46,53 @@ export async function planPreviews(db: SupabaseClient) {
     if (result.error) throw result.error;
     assets.push(...result.data);
   }
-  const existing = new Set<string>();
-  const store = db.storage.from(PREVIEW_BUCKET);
-  for (let offset = 0; ; offset += 100) {
-    const { data, error } = await store.list(PREVIEW_PREFIX,
-      { offset, limit: 100, sortBy: { column: 'name', order: 'asc' } });
-    if (error || !data) throw new Error('Could not check existing previews');
-    for (const item of data) existing.add(item.name);
-    if (data.length < 100) break;
+  const existing = await filenames(db, PREVIEW_PREFIX);
+  const paths: Record<string, string> = {};
+  for (const asset of assets) {
+    const path = previewObjectPath(asset);
+    if (path) paths[asset.id] = path;
   }
-  return missingPreviews(ids, assets, existing);
+  return { todo: missingPreviews(ids, assets, existing), timelines, paths, existing };
+}
+
+async function buildBases(db: SupabaseClient, plan: Awaited<ReturnType<typeof planPreviews>>, deadline: number) {
+  const store = db.storage.from(PREVIEW_BUCKET);
+  const built = await filenames(db, BASE_PREVIEW_PREFIX);
+  const { timelines, paths, existing } = plan;
+  let uploaded = 0, failed = 0;
+  for (const timeline of timelines) {
+    if (uploaded + failed >= 5 || Date.now() >= deadline) break;
+    const path = basePreviewPath(timeline, paths);
+    if (!path) continue;
+    const name = path.slice(BASE_PREVIEW_PREFIX.length + 1);
+    const ids = [...new Set(timeline.clips.map(c => c.assetId))];
+    if (built.has(name) || !ids.every(id => existing.has(paths[id].slice(PREVIEW_PREFIX.length + 1)))) continue;
+    const dir = await mkdtemp(join(tmpdir(), 'reel-base-'));
+    try {
+      const inputs = new Map<string, string>();
+      let bytes = 0;
+      for (const id of ids) {
+        if (Date.now() >= deadline) break;
+        const { data, error } = await store.download(paths[id]);
+        if (error || !data) throw new Error('Missing input');
+        bytes += data.size;
+        if (bytes > MAX_SOURCE_BYTES) throw new Error('Base inputs too large');
+        const file = join(dir, String(inputs.size) + '.mp4');
+        await writeFile(file, new Uint8Array(await data.arrayBuffer()));
+        inputs.set(id, file);
+      }
+      if (Date.now() >= deadline) break;
+      const file = await encodeBasePreview(timeline, inputs, dir);
+      const { error } = await store.upload(path, await readFile(file),
+        { contentType: 'video/mp4', cacheControl: '86400', upsert: false });
+      if (error) throw error;
+      built.add(name);
+      uploaded++;
+    } catch { failed++; }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  }
+  console.log('Continuous previews completed.', { uploaded, failed });
+  if (failed) process.exitCode = 1;
 }
 
 // Keep only one file in progress and enforce the cap even if the Drive row
@@ -70,8 +120,8 @@ async function download(drive: drive_v3.Drive, source: Source, input: string) {
 async function main() {
   const db = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { autoRefreshToken: false, persistSession: false } });
-  const todo = await planPreviews(db);
-  if (!todo.length) return console.log('No new preview files needed.');
+  const plan = await planPreviews(db);
+  const { todo } = plan;
   const drive = todo.some(t => !t.posterOnly) ? await getDriveClient() : null;
   const store = db.storage.from(PREVIEW_BUCKET);
   const deadline = Date.now() + 22 * 60_000;
@@ -91,6 +141,7 @@ async function main() {
         const { error } = await store.upload(path, await readFile(output),
           { contentType: mime, cacheControl: '86400', upsert: false });
         if (error) throw error;
+        plan.existing.add(path.slice(PREVIEW_PREFIX.length + 1));
         uploaded++;
       }
       if (poster) {
@@ -115,6 +166,7 @@ async function main() {
   }
   console.log('Private previews completed.', { uploaded, posters, posterFailures, skipped, failed, remaining: todo.length - attempted });
   if (failed) process.exitCode = 1;
+  await buildBases(db, plan, deadline + 2 * 60_000);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

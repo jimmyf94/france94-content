@@ -63,6 +63,13 @@ export const timelineOverlaySchema = overlay;
 export type TimelineAudio = z.infer<typeof audio>;
 export type ReelTimeline = z.infer<typeof spec>;
 export const clipFrames = (c: TimelineClip) => c.outFrame - c.inFrame;
+// This preview contains just the ordered source windows, centre-cropped to
+// cover 9:16. Studio composites transforms, opacity, titles and audio live.
+export function baseSequenceKey(t:ReelTimeline):string|null {
+  if(t.clips.length<3 || (t.clips.length<8 && !t.clips.some(c=>clipFrames(c)<TIMELINE_FPS*2)))return null;
+  if(t.clips.some(c=>c.kind!=='video'||c.volume!==0||c.transform?.fit==='contain'))return null;
+  return JSON.stringify(t.clips.map(c=>[c.assetId,c.inFrame,c.outFrame]));
+}
 export const timelineFrames = (t: ReelTimeline) => t.clips.reduce((n, c) => n + clipFrames(c), 0);
 export const timelineAssetIds = (t: ReelTimeline) => [...new Set([
   ...t.clips.flatMap(c => [c.assetId, ...c.overlays.flatMap(o => o.assetId ? [o.assetId] : [])]),
