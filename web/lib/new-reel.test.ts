@@ -48,7 +48,7 @@ const draft = { title: '  Départ  ', assetIds: [first.id, third.id, first.id] }
 const library = '/candidates/new/timeline/assets';
 const ctx = { params: Promise.resolve({ id: 'new' }) };
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, storage=true) {
   Object.assign(process.env, {
     NEXT_PUBLIC_SUPABASE_URL: 'https://db.invalid', NEXT_PUBLIC_SUPABASE_ANON_KEY: 'test',
     SUPABASE_URL: 'https://db.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test', ALLOWED_EMAILS: 'test@example.invalid',
@@ -73,6 +73,12 @@ function fixture(t: TestContext) {
       return Response.json(candidate ? [candidate] : []);
     }
     if (path === '/rest/v1/production_jobs' && method === 'PATCH') return Response.json([]);
+    if (path === '/storage/v1/object/sign/asset-thumbnails') {
+      if (!storage) return Response.json({message:'Preview storage unavailable'}, {status:503});
+      return Response.json(body.paths.map((path:string) => ({
+        path, error:null, signedURL:'/object/sign/asset-thumbnails/'+path+'?token=fixture',
+      })));
+    }
     throw new Error('Unexpected request');
   });
   return calls;
@@ -107,6 +113,30 @@ test('only authenticated asset search accepts the new placeholder, without expos
   assert.equal(result.status, 200);
   assert.deepEqual((await result.json()).items, [photo, video, short]);
   assert.deepEqual(calls.map(c => c.path), ['/rest/v1/content_assets']);
+});
+
+test('the picker signs only eligible sources and posters in one batch before a draft exists', async t=>{
+  const calls=fixture(t);
+  const preview=await search(request(undefined,library+'?previews=1'),ctx);
+  assert.equal(preview.status,200);
+  const {items,assets}=await preview.json();
+  assert.deepEqual(items,[photo,video,short]);
+  assert.deepEqual(Object.keys(assets.media), [first.id,second.id]);
+  assert.deepEqual(Object.keys(assets.posters), [first.id,second.id]);
+  assert.match(assets.media[second.id], /\.mp4\?token=fixture$/);
+  assert.match(assets.posters[first.id], /\.webm\.jpg\?token=fixture$/);
+  assert.ok(!JSON.stringify(assets).includes(first.drive_file_id));
+  assert.deepEqual(calls.map(c=>c.path),['/rest/v1/content_assets','/storage/v1/object/sign/asset-thumbnails']);
+  assert.equal((calls[1].body.paths as string[]).length,4);
+});
+
+test('a preview storage failure leaves all allowed originals selectable', async t=>{
+  fixture(t,false);
+  const preview=await search(request(undefined,library+'?previews=1'),ctx);
+  assert.equal(preview.status,200);
+  const {items,assets}=await preview.json();
+  assert.deepEqual(items,[photo,video,short]);
+  assert.deepEqual(assets?.media??{},{});
 });
 
 test('creation writes just one review draft and subsequent edits track the active media', async t => {

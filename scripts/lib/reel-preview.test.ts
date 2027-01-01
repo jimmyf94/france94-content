@@ -58,7 +58,7 @@ test('only 40 new original files at most, skipping known previews and large inpu
   const assets = Array.from({ length: 60 }, source);
   const ids = assets.map(a => a.id);
   assets[1].file_size = MAX_SOURCE_BYTES + 1;
-  assets[2].duration_seconds = 181;
+  assets[2].duration_seconds = 901;
   assets[3].mime_type = 'image/jpeg';
   const existing = new Set([basename(previewObjectPath(assets[0])!)]);
   const todo = missingPreviews([ids[3], ...ids, ...ids], assets, existing);
@@ -172,6 +172,20 @@ test('silent landscape HLG is tone mapped to SDR with the original framing', () 
     assert.equal(result.hasAudio, false);
     assert.equal((result.raw.streams as { color_transfer: string }[])[0].color_transfer, 'bt709');
   }));
+
+test('normal WebM footage and larger camera originals qualify without a draft', async () => {
+  const camera = {...source(),file_size:315*1024*1024,duration_seconds:246};
+  assert.equal(missingPreviews([camera.id],[camera],new Set()).length,1);
+  await withTempDir('reel-preview-',async dir=>{
+    const input=join(dir,'opaque.webm');
+    ff('-f','lavfi','-i','testsrc2=s=240x320:r=30:d=0.4','-c:v','libvpx-vp9','-deadline','realtime',input);
+    const output=await encodePreview(input,dir,'video/webm');
+    assert.ok(output);
+    const result=await probeVideo(output);
+    assert.equal(result.width,240);
+    assert.ok(Math.abs(result.durationSeconds!-0.4)<0.05);
+  });
+});
 
 test('VP9 preview keeps both transparent and opaque pixels, without flattening', () =>
   withTempDir('reel-preview-', async dir => {

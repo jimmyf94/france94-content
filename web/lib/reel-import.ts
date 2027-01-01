@@ -181,7 +181,14 @@ async function register(s: Session, response: Response) {
   }
   const item = asTimelineAsset(row as unknown as Record<string, unknown>);
   if (!item) throw new TimelineError('This media is unavailable in Studio.', 422);
-  return { item };
+  // Keep the Drive reference on the server. A resumed final response can
+  // resolve to an already registered asset, which must not create another job.
+  return { item, previewSource: data && !error ? {
+    id:s.assetId,drive_file_id:stored.id,checksum:stored.md5Checksum??null,
+    mime_type:mimeType,duration_seconds:s.frames===null?null:s.frames/30,
+    file_size:s.size,thumbnail_path:null,hard_locked:false,usage_status:null,
+    candidate_eligibility:'manual_only',
+  } : null };
 }
 
 export async function continueImport(actor: string, ticket: string, range: string, bytes: Buffer) {

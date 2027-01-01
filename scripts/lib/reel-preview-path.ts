@@ -4,6 +4,7 @@ import { baseSequenceKey, type ReelTimeline } from './reel-timeline.js';
 export const PREVIEW_BUCKET = 'asset-thumbnails';
 export const PREVIEW_PREFIX = 'reel-preview/v1';
 export const BASE_PREVIEW_PREFIX = 'reel-base/v1';
+export { MAX_PREVIEW_SOURCE_SECONDS as MAX_SOURCE_SECONDS } from './reel-timeline.js';
 
 type PreviewSource = { id: string; mime_type: string; checksum?: string | null; drive_file_id: string };
 
@@ -11,7 +12,7 @@ type PreviewSource = { id: string; mime_type: string; checksum?: string | null; 
 // contain a Drive ID or a filename, and a replacement needs a new object.
 export function previewObjectPath(asset: PreviewSource): string | null {
   const mime = asset.mime_type?.split(';')[0]?.trim().toLowerCase();
-  const ext = mime === 'video/mp4' || mime === 'video/quicktime' ? 'mp4'
+  const ext = ['video/mp4','video/quicktime','video/x-matroska','video/x-m4v','video/mpeg','video/x-msvideo'].includes(mime) ? 'mp4'
     : mime === 'video/webm' ? 'webm'
     : mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave' ? 'm4a' : null;
   if (!ext || !asset.drive_file_id?.trim() ||

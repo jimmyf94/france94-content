@@ -2,10 +2,24 @@ import type { NextRequest } from 'next/server';
 import { beginImport, continueImport } from '@/lib/reel-import';
 import { REEL_IMPORT_CHUNK } from '@/lib/reel-import-formats';
 import { TimelineError } from '@/lib/timeline-assets';
+import { getSupabaseServiceRole } from '@/lib/supabase-server';
+import { playbackForIds, withDeadline } from '@/lib/timeline-playback';
+import { validReelId } from '@/lib/weekly-reels';
+import { queueImportPreview } from '@/lib/import-preview';
 import { reelResponse, reviewActor } from '@/lib/weekly-reels-server';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 120;
+
+// Only sign eligible library rows. A lookup never starts a job or accepts
+// an object path, so polling cannot be used to queue arbitrary downloads.
+export async function GET(req:NextRequest){
+  const actor=await reviewActor(req);
+  if(actor instanceof Response)return actor;
+  const ids=(req.nextUrl.searchParams.get('ids')??'').split(',');
+  if(ids.length>40||!ids.every(validReelId))return reelResponse({error:'Invalid preview selection.'},400);
+  return reelResponse(await withDeadline(playbackForIds(getSupabaseServiceRole(),ids),{media:{},posters:{}},4000));
+}
 
 // Bound incoming bytes even when a proxy supplied no Content-Length.
 async function read(req: NextRequest, limit: number) {
@@ -42,9 +56,12 @@ async function ingest(req: NextRequest, first: boolean) {
       catch { return reelResponse({ error: 'Invalid import metadata.' }, 400); }
       return reelResponse(await beginImport(actor.id, body), 201);
     }
+    const bytes=await read(req,REEL_IMPORT_CHUNK);
     const result = await continueImport(actor.id, req.headers.get('x-studio-import') ?? '',
-      req.headers.get('content-range') ?? '', await read(req, REEL_IMPORT_CHUNK));
-    return reelResponse(result, 'item' in result ? 201 : 200);
+      req.headers.get('content-range') ?? '', bytes);
+    if(!('item' in result))return reelResponse(result);
+    if(result.previewSource)queueImportPreview(result.previewSource,bytes);
+    return reelResponse({item:result.item},201);
   } catch (error) {
     if (error instanceof TimelineError) return reelResponse({ error: error.message }, error.status);
     // Upstream errors can include the Drive session URL. Never return or log it.

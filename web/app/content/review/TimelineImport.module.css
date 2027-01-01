@@ -10,6 +10,6 @@
 .row div { flex:1; min-width:0; }
 .row strong { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .row small { color:var(--muted); }
-.dialog footer { display:flex; justify-content:space-between; margin-top:16px; }
+.dialog footer { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; margin-top:16px; }
 .dialog footer button:last-child,.trigger { background:var(--accent); color:#171717; }
 .dialog button:disabled,.trigger:disabled { opacity:.55; cursor:default; }

@@ -25,24 +25,38 @@ async function filenames(db: SupabaseClient, prefix: string) {
   }
 }
 
-export async function planPreviews(db: SupabaseClient) {
+// A scan, rather than a list of IDs on the public workflow, also catches
+// interrupted uploads and merged workflow dispatches. Keep the lookback
+// bounded so a deployment does not transcode the entire historic library.
+export async function planPreviews(db: SupabaseClient, now=Date.now()) {
   const bucket = await db.storage.getBucket(PREVIEW_BUCKET);
   if (bucket.error || bucket.data?.public !== false) throw new Error('A private bucket is required');
+  const eligible = () => db.from('content_assets')
+    .select('id,mime_type,checksum,drive_file_id,file_size,duration_seconds,thumbnail_path')
+    .eq('status','processed').not('drive_file_id','is',null)
+    .or('hard_locked.is.null,hard_locked.eq.false')
+    .or('candidate_eligibility.is.null,candidate_eligibility.in.(eligible,manual_only)')
+    .or('usage_status.is.null,usage_status.not.in.(archived,hard_locked)');
+  const recent:Source[]=[];
+  const since=new Date(now-7*86400_000).toISOString();
+  for(let offset=0; ;offset+=200){
+    const result=await eligible().in('media_type',['video','audio']).gte('processed_at',since)
+      .order('processed_at',{ascending:false}).order('id',{ascending:false}).range(offset,offset+199);
+    if(result.error)throw result.error;
+    recent.push(...result.data);
+    if(result.data.length<200)break;
+  }
   const drafts = await db.from('post_candidates').select('reel_instructions')
     .eq('post_type', 'reel').in('status', ['needs_review','needs_rewrite'])
     .not('reel_instructions->timeline', 'is', null)
     .order('updated_at', { ascending: false }).limit(32);
   if (drafts.error) throw drafts.error;
   const timelines = draftTimelines(drafts.data ?? []);
-  const ids = [...new Set(timelines.flatMap(timelineAssetIds))];
-  const assets: Source[] = [];
+  const seen=new Set(recent.map(asset=>asset.id));
+  const ids = [...new Set(timelines.flatMap(timelineAssetIds))].filter(id=>!seen.has(id));
+  const assets: Source[] = [...recent];
   for (let i = 0; i < ids.length; i += 60) {
-    const result = await db.from('content_assets')
-      .select('id,mime_type,checksum,drive_file_id,file_size,duration_seconds,thumbnail_path')
-      .in('id', ids.slice(i, i + 60)).eq('status', 'processed')
-      .or('hard_locked.is.null,hard_locked.eq.false')
-      .or('candidate_eligibility.is.null,candidate_eligibility.in.(eligible,manual_only)')
-      .or('usage_status.is.null,usage_status.not.in.(archived,hard_locked)');
+    const result = await eligible().in('id', ids.slice(i, i + 60));
     if (result.error) throw result.error;
     assets.push(...result.data);
   }
@@ -52,7 +66,7 @@ export async function planPreviews(db: SupabaseClient) {
     const path = previewObjectPath(asset);
     if (path) paths[asset.id] = path;
   }
-  return { todo: missingPreviews(ids, assets, existing), timelines, paths, existing };
+  return { todo: missingPreviews([...seen,...ids], assets, existing), timelines, paths, existing };
 }
 
 async function buildBases(db: SupabaseClient, plan: Awaited<ReturnType<typeof planPreviews>>, deadline: number) {
@@ -140,7 +154,7 @@ async function main() {
         output = preview;
         const { error } = await store.upload(path, await readFile(output),
           { contentType: mime, cacheControl: '86400', upsert: false });
-        if (error) throw error;
+        if (error && error.status!==409 && Number(error.statusCode)!==409) throw error;
         plan.existing.add(path.slice(PREVIEW_PREFIX.length + 1));
         uploaded++;
       }
@@ -153,7 +167,7 @@ async function main() {
           }
           const { error } = await store.upload(path + '.jpg', await encodePoster(output),
             { contentType: 'image/jpeg', cacheControl: '86400', upsert: false });
-          if (error) throw error;
+          if (error && error.status!==409 && Number(error.statusCode)!==409) throw error;
           posters++;
         } catch { posterFailures++; } // A missing poster must not block a playable preview.
       }

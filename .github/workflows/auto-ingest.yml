@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,6 +60,11 @@ jobs:
         run: |
           set -o pipefail
           npm run auto:ingest-tick 2>&1 | awk '
+            /^\[preview\][[:space:]]+(ready|cached|skipped|deferred|unavailable)$/ {
+              print; fflush()
+              if ($2 == "deferred" || $2 == "unavailable") repair=1
+            }
+            END { if (repair) print "repair=1" >> ENVIRON["GITHUB_OUTPUT"] }
             /^ingest summary: scanned=[0-9]+ inserted=[0-9]+ skipped=[0-9]+ errors=[0-9]+$/ ||
             /^summary: processed=[0-9]+ (analyzed|geocoded|skipped)=[0-9]+ (failed|skipped)=[0-9]+( (failed|skipped)=[0-9]+)?$/ { print; fflush() }
             /^\[auto-ingest\][[:space:]]+(disabled; exiting|skipped_interval_gate:)/ { print "Not due or disabled" }
@@ -125,3 +130,13 @@ jobs:
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: node --experimental-strip-types scripts/notify-ingest.ts "${{ job.status }}"
+      - name: Recover deferred previews
+        if: ${{ !cancelled() && steps.media.outputs.repair == '1' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: node --import tsx scripts/prepare-reel-previews.ts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          GOOGLE_OAUTH_CLIENT_SECRETS_JSON: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRETS_JSON }}

@@ -386,7 +386,7 @@ async function runAssetDrain(supabase: SupabaseClient, assets: Map<string, Impor
 
     console.log('[auto-ingest]\tstep: analyze');
     // Validate the full path with a small first batch before committing more API calls.
-    const analysis = await analyzePendingAssets(passes === 1 ? 2 : undefined);
+    const analysis = await analyzePendingAssets(passes === 1 ? 2 : undefined, startedMs + maxRuntimeMs);
 
     console.log('[auto-ingest]\tstep: geocode');
     const geo = await reverseGeocodePendingAssets();

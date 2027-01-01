@@ -7,6 +7,7 @@ import { getSupabaseServiceRole } from '@/lib/supabase-server';
 import { asTimelineAsset, TIMELINE_ASSET_COLUMNS, TimelineError } from '@/lib/timeline-assets';
 import { encodeTimelineAudio, MAX_AUDIO_BYTES } from '@/lib/timeline-audio';
 import { loadTimelineReel, timelineFailure, timelineLock } from '@/lib/timeline-server';
+import { playbackForRows, withDeadline, type PlaybackRow } from '@/lib/timeline-playback';
 import { reelResponse, reviewAccess, type ReelContext } from '@/lib/weekly-reels-server';
 
 export const runtime = 'nodejs';
@@ -18,6 +19,7 @@ export async function GET(req: NextRequest, { params }: ReelContext) {
   const denied = await reviewAccess(req, id === 'new' ? undefined : id);
   if (denied) return denied;
   const sp = req.nextUrl.searchParams;
+  const previews = sp.get('previews') === '1';
   const type = sp.get('type') || '';
   const offset = Number(sp.get('offset') || 0);
   const limit = 24;
@@ -27,7 +29,8 @@ export async function GET(req: NextRequest, { params }: ReelContext) {
   try {
     const db = getSupabaseServiceRole();
     if (id !== 'new') await loadTimelineReel(db, id);
-    let query = db.from('content_assets').select(TIMELINE_ASSET_COLUMNS)
+    const columns = previews ? TIMELINE_ASSET_COLUMNS + ',checksum,thumbnail_path' : TIMELINE_ASSET_COLUMNS;
+    let query = db.from('content_assets').select(columns)
       .eq('status', 'processed').not('drive_file_id', 'is', null)
       .or('hard_locked.is.null,hard_locked.eq.false')
       .or('candidate_eligibility.is.null,candidate_eligibility.in.(eligible,manual_only)')
@@ -46,9 +49,17 @@ export async function GET(req: NextRequest, { params }: ReelContext) {
     }
     const { data, error } = await query;
     if (error) throw error;
-    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    const rows = (data ?? []) as unknown as (Record<string, unknown> & PlaybackRow)[];
+    const eligible = rows.slice(0, limit).flatMap(row => {
+      const item = asTimelineAsset(row);
+      return item ? [{ row, item }] : [];
+    });
+    const assets = previews
+      ? await withDeadline(playbackForRows(db, eligible.map(entry => entry.row)), undefined)
+      : undefined;
     return reelResponse({
-      items: rows.slice(0, limit).map(asTimelineAsset).filter(Boolean),
+      items: eligible.map(entry => entry.item),
+      assets,
       next_offset: rows.length > limit ? offset + limit : null,
     });
   } catch (e) { return timelineFailure(e); }

@@ -3,6 +3,7 @@ import { isFont } from './reel-font-catalog.js';
 
 // Inclusive in, exclusive out. Timing is always integer frames, including PNG cues.
 export const TIMELINE_FPS = 30;
+export const MAX_PREVIEW_SOURCE_SECONDS = 15 * 60;
 export const MAX_TIMELINE_FRAMES = 120 * TIMELINE_FPS;
 export const MAX_TIMELINE_CLIPS = 40;
 export const MAX_VIDEO_LAYERS = 4;

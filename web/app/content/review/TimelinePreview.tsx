@@ -33,12 +33,16 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady, med
   const node = useRef<HTMLMediaElement|null>(null);
   const attach=useCallback((el:HTMLMediaElement|null)=>{node.current=el;},[]);
   const [fallback,setFallback]=useState(false);
-  // Keep the current shot uninterrupted when the background worker finishes.
-  // Media is keyed by shot and file, so the next mount picks up the new URL.
-  const [initialSource]=useState(source);
-  const url=(!fallback && initialSource)||previewUrl(file);
+  const [preview,setPreview]=useState(source);
+  const url=(!fallback && preview)||previewUrl(file);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // Pick up an import that finished in the background once paused. Never
+  // interrupt a running shot, or retry a preview after it failed to decode.
+  useEffect(()=>{
+    if(play || preview || !source)return;
+    setLoaded(false);setFailed(false);setPreview(source);
+  },[play,preview,source]);
   const time = frame / FPS;
   const ready=useCallback((ok:boolean)=>{
     const el=node.current;
@@ -91,7 +95,7 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady, med
     onLoadedMetadata: () => setLoaded(true),
     onLoadedData: () => ready(true),
     onError: () => {
-      if(initialSource&&!fallback){setLoaded(false);setFallback(true);}
+      if(preview&&!fallback){setLoaded(false);setFallback(true);}
       else setFailed(true);
     },
     onCanPlay: () => ready(true),

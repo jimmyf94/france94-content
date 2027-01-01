@@ -3,17 +3,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { TIMELINE_FPS, type TimelineSource } from '@fr94/reel-timeline';
 import { assetImageStillUrl, assetVideoPosterUrl } from '@/lib/asset-media-urls';
+import type { PlaybackAssets } from '@/lib/timeline-playback';
+import { ReviewVideo } from './ReviewVideo';
 import styles from './TimelineLibrary.module.css';
 
 type Props = {
   candidateId: string;
   mode: 'replace' | 'insert' | 'audio' | 'graphic' | 'video';
-  onPick: (source: TimelineSource) => void;
+  onPick: (source: TimelineSource, previews?: PlaybackAssets) => void;
   onClose: () => void;
   offline?: boolean;
 };
-type Item = TimelineSource & { description?: string; mimeType?: string };
-type Results = { items: Item[]; next_offset: number | null };
+type Item = TimelineSource & { description?: string; preview?: string; poster?: string };
+type Results = { items: Item[]; next_offset: number | null; assets?: PlaybackAssets };
 type Kind = TimelineSource['kind'];
 
 const duration = (item: Item) => item.kind === 'image' ? 'Photo' : (item.sourceFrames / TIMELINE_FPS).toFixed(1) + 's';
@@ -41,12 +43,14 @@ function LibraryResults({ url, type, query, preview }: {
     const cancel = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const params = new URLSearchParams({ q: query, type, offset: String(offset) });
+        const params = new URLSearchParams({ q: query, type, offset: String(offset), previews: '1' });
         const result = await request<Results>(url + '?' + params, { signal: cancel.signal, cache: 'no-store' });
         if (cancel.signal.aborted) return;
         setPage(prev => {
           const seen = new Set(prev.items.map(item => item.assetId));
-          const added = result.items.filter(item => item.kind === type && !seen.has(item.assetId));
+          const added = result.items.filter(item => item.kind === type && !seen.has(item.assetId)).map(item => ({
+            ...item, preview:result.assets?.media[item.assetId], poster:result.assets?.posters[item.assetId],
+          }));
           return { items: prev.items.concat(added), next_offset: result.next_offset };
         });
       } catch (e) {
@@ -71,7 +75,10 @@ function LibraryResults({ url, type, query, preview }: {
               <span className={styles.still}>
                 <span aria-hidden="true">Preview</span>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img alt="" src={thumbnail(item)} loading="lazy" decoding="async" onError={e => { e.currentTarget.hidden = true; }} />
+                <img alt="" src={item.poster || thumbnail(item)} loading="lazy" decoding="async" onError={e => {
+                  if (item.poster && e.currentTarget.getAttribute('src') === item.poster) e.currentTarget.src = thumbnail(item);
+                  else e.currentTarget.hidden = true;
+                }} />
                 <small>{duration(item)}</small>
               </span>
             )}
@@ -97,16 +104,17 @@ function Audition({ item, mode, onPick, back }: {
   item: Item; mode: Props['mode']; onPick: Props['onPick']; back: () => void;
 }) {
   const [failed, setFailed] = useState(false);
-  const src = '/api/content-assets/' + encodeURIComponent(item.assetId) + '/preview';
-  const fail = () => setFailed(true);
+  const [preview, setPreview] = useState(item.preview);
+  const src = preview || '/api/content-assets/' + encodeURIComponent(item.assetId) + '/preview';
+  const fail = () => preview ? setPreview(undefined) : setFailed(true);
   return (
     <div className={styles.audition}>
       <div className={styles.details}>
         <div className={styles.player}>
           {failed ? <p role="alert">This browser couldn’t preview the file.</p>
             : item.kind === 'audio' ? <audio controls src={src} preload="metadata" onError={fail} />
-            : item.kind === 'video' ? <video playsInline controls muted preload="metadata" src={src}
-              poster={thumbnail(item)} onError={fail} aria-label={item.name} />
+            : item.kind === 'video' ? <ReviewVideo muted preload="metadata" src={src}
+              poster={item.poster || thumbnail(item)} onError={fail} aria-label={item.name} />
             // eslint-disable-next-line @next/next/no-img-element
             : <img alt={item.name} src={src} onError={fail} />}
         </div>
@@ -118,7 +126,11 @@ function Audition({ item, mode, onPick, back }: {
         <button type="button" className={styles.secondary} onClick={back}>Back</button>
         <button type="button" className={styles.primary} onClick={() => {
           const { assetId, name, kind, sourceFrames } = item;
-          onPick({ assetId, name, kind, sourceFrames, mimeType:item.mimeType });
+          // Keep the temporary signatures separate from all editable media.
+          onPick({ assetId, name, kind, sourceFrames, mimeType:item.mimeType }, {
+            media:preview ? { [assetId]:preview } : {},
+            posters:item.poster ? { [assetId]:item.poster } : {},
+          });
         }}>{label[mode]}</button>
       </div>
     </div>
@@ -170,7 +182,7 @@ function Picker({ candidateId, mode, onPick, onClose, offline }: Props) {
         <h3>{label[mode]}</h3>
         <button type="button" aria-label="Close media library" onClick={onClose}>×</button>
       </header>
-      {selected && <Audition item={selected} mode={mode} onPick={onPick} back={() => setSelected(null)} />}
+      {selected && <Audition key={selected.assetId} item={selected} mode={mode} onPick={onPick} back={() => setSelected(null)} />}
       <div className={styles.browse} hidden={!!selected}>
         <div className={styles.filters}>
           <input type="search" aria-label="Search media" placeholder={audio ? 'Search audio' : 'Search by name, scene or place'}

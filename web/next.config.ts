@@ -15,6 +15,7 @@ const nextConfig: NextConfig = {
   // Allow file tracing to reach repo-root `scripts/prompts/` (outside `web/`).
   outputFileTracingRoot: repoRoot,
   outputFileTracingIncludes: {
+    '/api/content-review/imports': [...ffmpeg, '../node_modules/ffprobe-static/bin/linux/x64/ffprobe'],
     '/api/content-assets/*/poster': ffmpeg,
     '/api/content-review/candidates/*/timeline/assets': ffmpeg,
     '/api/content-review/weekly-reels/*/soundtrack': ffmpeg,
@@ -26,7 +27,7 @@ const nextConfig: NextConfig = {
       '../prompts/**/*.md',
     ],
   },
-  serverExternalPackages: ['googleapis', 'undici', 'heic-convert', 'ffmpeg-static'],
+  serverExternalPackages: ['googleapis', 'undici', 'heic-convert', 'ffmpeg-static', 'ffprobe-static'],
   // Shared `scripts/lib/ai` uses NodeNext-style `.js` import specifiers; map them to `.ts` sources.
   webpack: (config) => {
     config.resolve = config.resolve ?? {};

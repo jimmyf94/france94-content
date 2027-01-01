@@ -54,6 +54,7 @@ import {
   type ParsedClip,
 } from './lib/content-clips.js';
 import { loadActiveSeries } from './lib/content-series.js';
+import { ingestReelPreview } from './lib/ingest-reel-preview.js';
 
 const activityEnum = z.enum([
   'run',
@@ -153,6 +154,10 @@ type MediaCategory = 'image' | 'video' | 'audio' | 'other';
 type PendingAsset = {
   id: string;
   drive_file_id: string;
+  checksum: string | null;
+  hard_locked: boolean | null;
+  usage_status: string | null;
+  candidate_eligibility: string | null;
   mime_type: string | null;
   file_size: number | string | null;
   original_filename: string;
@@ -220,7 +225,7 @@ export async function getPendingAssets(
 ): Promise<PendingAsset[]> {
   const { data, error } = await supabase
     .from('content_assets')
-    .select('id, drive_file_id, mime_type, file_size, original_filename, current_filename, metadata_raw')
+    .select('id, drive_file_id, mime_type, file_size, checksum, hard_locked, usage_status, candidate_eligibility, original_filename, current_filename, metadata_raw')
     .eq('status', 'new')
     .order('imported_at', { ascending: true })
     .limit(limit);
@@ -1096,7 +1101,7 @@ export function isProviderBlocker(error: unknown): boolean {
     /invalid_grant|API_KEY_INVALID|API key (?:not valid|expired)|RESOURCE_EXHAUSTED|quota exceeded|billing|model[s/]?.*(?:not found|not supported for generateContent)|fetch failed|ECONNRESET|ETIMEDOUT/i.test(msg);
 }
 
-export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendingAssetsSummary> {
+export async function analyzePendingAssets(limit?: number, previewDeadline?: number): Promise<AnalyzePendingAssetsSummary> {
   const batchSize = Math.min(limit ?? Infinity, envInt('CONTENT_ANALYSIS_BATCH_SIZE', 5));
   const maxBytes = maxAnalysisFileBytes();
 
@@ -1350,6 +1355,14 @@ export async function analyzePendingAssets(limit?: number): Promise<AnalyzePendi
         console.log(`[thumb]\tstored\t${asset.id}\t${thumbResult.thumbnail_path}`);
       } else {
         console.warn(`[thumb]\tnot stored\t${asset.id}`);
+      }
+
+      if (category === 'video' || category === 'audio') {
+        const preview = await ingestReelPreview(supabase, {
+          ...asset, mime_type: mimeType, file_size: dbSize, duration_seconds: durationSeconds,
+          thumbnail_path: thumbResult.thumbnail_path,
+        }, buffer, previewDeadline);
+        console.log(`[preview]\t${preview}`);
       }
 
       const jpegRevision = heic

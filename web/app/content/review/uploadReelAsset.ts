@@ -1,4 +1,5 @@
 import type { TimelineSource } from '@fr94/reel-timeline';
+import type { PlaybackAssets } from '@/lib/timeline-playback';
 import {
   reelImportFormat, REEL_IMPORT_CHUNK, REEL_IMPORT_MAX_BYTES, REEL_IMPORT_MAX_FRAMES,
   type ImportProgress, type ImportMetadata,
@@ -9,6 +10,58 @@ export { REEL_IMPORT_ACCEPT, REEL_IMPORT_MAX_BYTES } from '@/lib/reel-import-for
 type Uploaded = TimelineSource & { mimeType: string };
 type Result = ImportProgress | { item: Uploaded };
 const endpoint = '/api/content-review/imports';
+
+export async function getImportPreviews(ids:string[],signal:AbortSignal):Promise<PlaybackAssets> {
+  const result:PlaybackAssets={media:{},posters:{}};
+  const keys=[...new Set(ids)];
+  for(let i=0;i<keys.length;i+=40){
+    const batch=keys.slice(i,i+40);
+    const response=await fetch(endpoint+'?ids='+batch.map(encodeURIComponent).join(','),{
+      cache:'no-store',credentials:'same-origin',signal:AbortSignal.any([signal,AbortSignal.timeout(6000)]),
+    });
+    if(!response.ok)throw new Error('Preview check unavailable');
+    const data:PlaybackAssets=await response.json();
+    for(const id of batch){
+      if(data.media[id])result.media[id]=data.media[id];
+      if(data.posters[id])result.posters[id]=data.posters[id];
+    }
+  }
+  return result;
+}
+
+function delay(ms:number,signal:AbortSignal){
+  return new Promise<void>(resolve=>{
+    const timer=setTimeout(done,ms);
+    function done(){
+      clearTimeout(timer);
+      signal.removeEventListener('abort',done);
+      resolve();
+    }
+    signal.addEventListener('abort',done,{once:true});
+  });
+}
+
+// Registration is already complete. On cancellation, timeout or provider
+// failure, keep any prepared clips and let the editor pick up the rest.
+export async function waitForImportPreviews(ids:string[],report:(ready:number,total:number)=>void,
+  signal:AbortSignal, lookup=getImportPreviews, pause=delay):Promise<PlaybackAssets>{
+  const ready:PlaybackAssets={media:{},posters:{}};
+  const pending=new Set(ids);
+  const total=pending.size;
+  const until=AbortSignal.any([signal,AbortSignal.timeout(90_000)]);
+  for(let attempt=0;pending.size && !until.aborted;attempt++){
+    report(total-pending.size,total);
+    if(attempt)await pause(Math.min(attempt*1500,8000),until);
+    if(until.aborted)break;
+    try {
+      const batch=await lookup([...pending],until);
+      Object.assign(ready.media,batch.media);
+      Object.assign(ready.posters,batch.posters);
+      for(const id of pending)if(ready.media[id])pending.delete(id);
+    } catch { break; }
+  }
+  return ready;
+}
 
 async function measure(file: File, signal: AbortSignal): Promise<ImportMetadata> {
   const { name, size } = file;

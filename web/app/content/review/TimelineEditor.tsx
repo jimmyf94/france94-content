@@ -16,6 +16,8 @@ import { GradientInspector } from './TimelineGradient';
 import { TimelineTracks } from './TimelineTracks';
 import { TimelineLibrary } from './TimelineLibrary';
 import { TimelineImport } from './TimelineImport';
+import { getImportPreviews } from './uploadReelAsset';
+import { mergePreviews, unsavedPreviewKey } from './unsavedPreviews';
 import { centered, changeVideoOrder, insertMedia, type Insertion } from '@/lib/reel-insert';
 import type { TransformChange } from './TimelineTransform';
 import { TimelinePreview } from './TimelinePreview';
@@ -145,6 +147,28 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const [assets,setAssets]=useState(snapshot.assets);
   const posters=useTimelinePosters(t.clips,assets?.posters);
   const sequenceKey=useMemo(()=>baseSequenceKey(current),[current]);
+  // The saved snapshot doesn't yet include dropped media or newly selected
+  // library footage. Ask only for missing sources until ingest catches up.
+  const pending=useMemo(()=>unsavedPreviewKey(t,saved.timeline,assets),[t,saved.timeline,assets]);
+  useEffect(()=>{
+    if(offline||!pending)return;
+    const abort=new AbortController();
+    const delays=[10_000,20_000,30_000,60_000];
+    let timer:number,attempt=0;
+    const refresh=async()=>{
+      if(!document.hidden){
+        try {
+          const next=await getImportPreviews(pending.split(','),abort.signal);
+          if(!abort.signal.aborted && (Object.keys(next.media).length||Object.keys(next.posters).length)){
+            setAssets(old=>mergePreviews(old,next));
+          }
+        }catch{/* Leave the original available until a preview exists. */}
+      }
+      if(!abort.signal.aborted&&++attempt<delays.length)timer=window.setTimeout(refresh,delays[attempt]);
+    };
+    timer=window.setTimeout(refresh,delays[0]);
+    return ()=>{window.clearTimeout(timer);abort.abort();};
+  },[pending,offline]);
   // A new import can open before its private proxy exists. Pick up completed
   // files without reloading the document or overwriting local edits.
   useEffect(()=>{
@@ -379,18 +403,20 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   }
   function addText(){addLayer({kind:'text',text:'New title',y:1120,font:'poppins',weight:700});}
   function addGradient(){addLayer({kind:'gradient',text:'Gradient',gradient:{...DEFAULT_GRADIENT}});}
-  function insert(items:Insertion[]){
+  function insert(items:Insertion[],previews?:PlaybackAssets){
     const edit=insertMedia(t,items,index,frame);
+    if(previews)setAssets(old=>mergePreviews(old,previews));
     apply(edit.timeline,edit.selected,edit.frame);
     setPicker(null);setMobilePanel(false);
   }
-  function pick(source:TimelineSource) {
+  function pick(source:TimelineSource,previews?:PlaybackAssets) {
     if(picker==='replace'){
       const shorter=source.sourceFrames<clipFrames(clip);
       if(shorter&&!confirm('This clip is shorter. Shorten this shot to '+seconds(source.sourceFrames)+'s?'))return;
+      if(previews)setAssets(old=>mergePreviews(old,previews));
       apply(replaceShot(t,clip.id,source),clip.id,start);
     }else{
-      try{insert([{source,role:picker==='graphic'||picker==='audio'||picker==='video'?picker:'shot'}]);}
+      try{insert([{source,role:picker==='graphic'||picker==='audio'||picker==='video'?picker:'shot'}],previews);}
       catch(e){setError(describe(e));return;}
     }
     setPicker(null);setMobilePanel(false);

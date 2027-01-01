@@ -8,6 +8,9 @@ on:
       - scripts/prepare-reel-previews.ts
       - scripts/lib/reel-preview*.ts
   workflow_dispatch:
+  # Recover an interrupted import even if no editor is opened afterwards.
+  schedule:
+    - cron: '21 3,15 * * *'
 
 permissions:
   contents: read
@@ -20,7 +23,7 @@ jobs:
   previews:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:

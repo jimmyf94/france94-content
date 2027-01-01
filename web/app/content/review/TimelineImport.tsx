@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { reelImportFormat } from '@/lib/reel-import-formats';
 import type { Insertion, MediaRole } from '@/lib/reel-insert';
-import { REEL_IMPORT_ACCEPT, REEL_IMPORT_MAX_BYTES, uploadReelAsset } from './uploadReelAsset';
+import { MAX_PREVIEW_SOURCE_SECONDS, TIMELINE_FPS } from '@fr94/reel-timeline';
+import type { PlaybackAssets } from '@/lib/timeline-playback';
+import { REEL_IMPORT_ACCEPT, REEL_IMPORT_MAX_BYTES, uploadReelAsset, waitForImportPreviews } from './uploadReelAsset';
 import css from './TimelineImport.module.css';
 
 type Row = { file:File; role:MediaRole; options:MediaRole[]; error?:string; uploaded?:Insertion['source'] };
@@ -20,11 +22,12 @@ function prepare(file:File, initial:boolean):Row {
 }
 
 export function TimelineImport({initial=false,disabled=false,onOpen,onInsert}:{
-  initial?:boolean; disabled?:boolean; onOpen?:()=>void; onInsert:(items:Insertion[])=>void;
+  initial?:boolean; disabled?:boolean; onOpen?:()=>void; onInsert:(items:Insertion[],previews?:PlaybackAssets)=>void;
 }) {
   const input=useRef<HTMLInputElement>(null);
   const dialog=useRef<HTMLDialogElement>(null);
   const controller=useRef<AbortController|null>(null);
+  const [preparing,setPreparing]=useState<AbortController|null>(null);
   const [rows,setRows]=useState<Row[]>([]);
   const [dragging,setDragging]=useState(false);
   const [error,setError]=useState('');
@@ -78,10 +81,20 @@ export function TimelineImport({initial=false,disabled=false,onOpen,onInsert}:{
         setRows(list=>list.map((r,j)=>i===j?{...r,uploaded:source}:r));
         items.push({source,role:row.role});
       }
-      onInsert(items);
+      const ids=items.map(i=>i.source).filter(s=>s.kind==='video' &&
+        s.sourceFrames<=MAX_PREVIEW_SOURCE_SECONDS*TIMELINE_FPS).map(s=>s.assetId);
+      let previews:PlaybackAssets|undefined;
+      if(ids.length){
+        const skip=new AbortController();
+        setPreparing(skip);
+        previews=await waitForImportPreviews(ids,
+          (n,total)=>setProgress('Preparing previews · '+n+'/'+total),AbortSignal.any([upload.signal,skip.signal]));
+      }
+      if(upload.signal.aborted)return;
+      onInsert(items,previews);
       setRows([]);
     }catch(e){if(!upload.signal.aborted)setError((e as Error).message);}
-    finally{controller.current=null;setProgress('');}
+    finally{controller.current=null;setPreparing(null);setProgress('');}
   }
   return <>
     <input hidden ref={input} type="file" multiple
@@ -112,6 +125,7 @@ export function TimelineImport({initial=false,disabled=false,onOpen,onInsert}:{
       {error && <p role="alert">{error}</p>}
       <footer>
         <button type="button" onClick={close}>Cancel</button>
+        {preparing && <button type="button" onClick={()=>preparing.abort()}>Use originals now</button>}
         <button type="button" disabled={!!progress||rows.some(r=>r.error)} onClick={submit}>
           {progress || (rows.every(r=>r.uploaded)?'Add to Reel':'Import '+rows.length+(rows.length===1?' file':' files'))}</button>
       </footer>

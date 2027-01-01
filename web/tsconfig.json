@@ -30,6 +30,7 @@
       "@fr94/reel-assembly": ["../scripts/lib/reel-assembly"],
       "@fr94/reel-timeline": ["../scripts/lib/reel-timeline"],
       "@fr94/reel-preview-path": ["../scripts/lib/reel-preview-path"],
+      "@fr94/ingest-reel-preview": ["../scripts/lib/ingest-reel-preview"],
       "@fr94/reel-gradient": ["../scripts/lib/reel-gradient"],
       "@fr94/reel-clipboard": ["../scripts/lib/reel-clipboard"],
       "@fr94/reel-presets": ["../scripts/lib/reel-presets"],

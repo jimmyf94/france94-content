@@ -4,13 +4,12 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
 import { probeVideo } from './video-preprocess.js';
-import { PREVIEW_PREFIX, previewObjectPath } from './reel-preview-path.js';
+import { PREVIEW_PREFIX, previewObjectPath, MAX_SOURCE_SECONDS } from './reel-preview-path.js';
 import { parseTimeline, timelineAssetIds, timelineFrames, type ReelTimeline } from './reel-timeline.js';
 
 const MiB = 1024 * 1024;
-export const MAX_SOURCE_BYTES = 256 * MiB;
-const MAX_SOURCE_SECONDS = 180;
-const MAX_PREVIEW_BYTES = 24 * MiB;
+export const MAX_SOURCE_BYTES = 500 * MiB;
+const MAX_PREVIEW_BYTES = 45 * MiB;
 export const MAX_PER_RUN = 40;
 export type Source = {
   id: string; mime_type: string; checksum: string | null; drive_file_id: string;
@@ -112,16 +111,17 @@ async function checkAlpha(input: string, decoder: string) {
 
 // Scale without cropping or padding. Transform and fit are applied later in
 // Studio. Match the renderer's HDR-to-SDR mapping and frame sampling.
-function videoFilter(webm: boolean, hdr: boolean) {
+function videoFilter(webm: boolean, hdr: boolean, alpha: boolean, long: boolean) {
   const fps = 'fps=30:start_time=0:round=' + (webm ? 'near' : 'up') + ':eof_action=pass';
-  const scale = "scale='max(2,2*round(min(540,min(960,ih)*dar)/2))':'max(2,2*round(min(min(960,ih),540/dar)/2))'";
+  const [w,h] = long ? [360,640] : [540,960];
+  const scale = "scale='max(2,2*round(min("+w+",min("+h+",ih)*dar)/2))':'max(2,2*round(min(min("+h+",ih),"+w+"/dar)/2))'";
   const colour = hdr
     ? ',zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=tv'
     : ':out_range=tv:out_color_matrix=bt709';
-  return [fps, scale + colour, 'setsar=1', webm ? 'format=yuva420p' : 'format=yuv420p'].join(',');
+  return [fps, scale + colour, 'setsar=1', alpha ? 'format=yuva420p' : 'format=yuv420p'].join(',');
 }
 
-export async function encodePreview(input: string, directory: string, mime: PreviewTarget['mime']) {
+export async function encodePreview(input: string, directory: string, mime: PreviewTarget['mime'], timeoutMs=240_000) {
   const webm = mime === 'video/webm', audio = mime === 'audio/mp4';
   const output = join(directory, audio ? 'preview.m4a' : webm ? 'preview.webm' : 'preview.mp4');
   const source = await probeVideo(input);
@@ -132,37 +132,41 @@ export async function encodePreview(input: string, directory: string, mime: Prev
   const hdr = video?.color_transfer === 'smpte2084' || video?.color_transfer === 'arib-std-b67';
   const args = [...common];
   let transparent = false;
-  if (webm) {
+  const alpha=webm && (video?.tags?.alpha_mode ?? video?.tags?.ALPHA_MODE)==='1';
+  if (alpha) {
     const decoder = video?.codec_name === 'vp9' ? 'libvpx-vp9' : video?.codec_name === 'vp8' ? 'libvpx' : null;
-    if (!decoder || hdr || (video?.tags?.alpha_mode ?? video?.tags?.ALPHA_MODE) !== '1') return null;
+    if (!decoder || hdr) return null;
     transparent = await checkAlpha(input, decoder);
     args.push('-c:v', decoder);
-  } else if (!audio && /^(yuva|rgba|argb|bgra|gbrap)/.test(video?.pix_fmt ?? '')) {
+  } else if (!audio && (/^(yuva|rgba|argb|bgra|gbrap)/.test(video?.pix_fmt ?? '') ||
+      (video?.tags?.alpha_mode ?? video?.tags?.ALPHA_MODE)==='1')) {
     // Never bake a black background into a transparent MOV.
     return null;
   }
   args.push('-i', input, '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn',
     '-t', String(MAX_SOURCE_SECONDS), '-fs', String(MAX_PREVIEW_BYTES));
   if (!audio) {
-    args.push('-map', '0:V:0', '-vf', videoFilter(webm, hdr), '-threads', '2', '-g', '15',
+    // Leave room for audio and container overhead even on longer recordings.
+    const bitrate=Math.min(1100,Math.floor(MAX_PREVIEW_BYTES*8*0.9/seconds/1000)-96);
+    args.push('-map', '0:V:0', '-vf', videoFilter(webm, hdr, alpha, bitrate<650), '-threads', '2', '-g', '15',
       '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709');
     if (webm) {
-      args.push('-c:v', 'libvpx-vp9', '-auto-alt-ref', '0', '-pix_fmt', 'yuva420p', '-deadline', 'realtime',
-        '-cpu-used', '5', '-b:v', '0', '-crf', '30');
+      args.push('-c:v', 'libvpx-vp9', '-auto-alt-ref', '0', '-pix_fmt', alpha?'yuva420p':'yuv420p', '-deadline', 'realtime',
+        '-cpu-used', '5', '-b:v', seconds<=120?'0':bitrate+'k', '-crf', '30');
     } else {
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '24',
         '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709',
-        '-maxrate', '1100k', '-bufsize', '2200k', '-bf', '0', '-sc_threshold', '0');
+        '-maxrate', bitrate+'k', '-bufsize', (2*bitrate)+'k', '-bf', '0', '-sc_threshold', '0');
     }
   }
   args.push('-map', '0:a:0?', '-c:a', webm ? 'libopus' : 'aac', '-ac', '2', '-ar', '48000', '-b:a', '96k');
   if (!webm) args.push('-movflags', '+faststart');
-  await run(bin, [...args, output], { timeout: 150_000, killSignal: 'SIGKILL' });
+  await run(bin, [...args, output], { timeout: timeoutMs, killSignal: 'SIGKILL' });
   const bytes = (await stat(output)).size;
   if (!bytes || bytes >= MAX_PREVIEW_BYTES) return null;
   const result = await probeVideo(output);
   if (!result.durationSeconds || Math.abs(result.durationSeconds - seconds) > 0.1 ||
       source.hasAudio !== result.hasAudio || (!audio && (!result.width || !result.height))) return null;
-  if (webm && (await checkAlpha(output, 'libvpx-vp9')) !== transparent) return null;
+  if (alpha && (await checkAlpha(output, 'libvpx-vp9')) !== transparent) return null;
   return output;
 }

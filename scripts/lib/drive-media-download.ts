@@ -58,10 +58,11 @@ export async function fetchDriveFileMedia(
   drive: drive_v3.Drive,
   driveFileId: string,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const res = await drive.files.get(
     { fileId: driveFileId, alt: 'media', supportsAllDrives: true },
-    { responseType: 'stream' },
+    { responseType: 'stream', ...(signal ? {signal} : {}) },
   );
 
   const stream = res.data as unknown as NodeJS.ReadableStream;

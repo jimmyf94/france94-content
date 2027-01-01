@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { google } from 'googleapis';
 import { NextRequest } from 'next/server';
-import { POST, PUT } from '../app/api/content-review/imports/route';
-import { uploadReelAsset } from '../app/content/review/uploadReelAsset';
+import { GET, POST, PUT } from '../app/api/content-review/imports/route';
+import { getImportPreviews, uploadReelAsset } from '../app/content/review/uploadReelAsset';
 import { REEL_IMPORT_CHUNK as chunk, REEL_IMPORT_MAX_BYTES as max, type ImportProgress } from './reel-import-formats';
-import { validMediaHeader } from './reel-import';
+import { continueImport, validMediaHeader } from './reel-import';
 
 const origin = 'https://studio.invalid';
 const path = '/api/content-review/imports';
@@ -145,7 +145,10 @@ test('resume at actual Drive offset and retry a lost final response without dupl
   assert.equal(probe.offset,halfway.offset);
   const last = await put(probe,source.subarray(probe.offset),file.size);
   assert.equal(last.status,201);
-  const {item} = await last.json();
+  const saved = await last.json();
+  const {item} = saved;
+  assert.deepEqual(Object.keys(saved), ['item']);
+  assert.ok(!JSON.stringify(saved).includes('drive-media'));
   assert.equal(item.sourceFrames,file.frames);
   assert.equal(item.name,file.name);
   assert.equal(item.mimeType,'video/webm');
@@ -157,6 +160,60 @@ test('resume at actual Drive offset and retry a lost final response without dupl
   assert.deepEqual(await (await put(probe,new Uint8Array(),file.size)).json(),{item});
   state.mismatch = true;
   assert.equal((await put(probe,new Uint8Array(),file.size)).status,502);
+});
+
+test('only the initial completed registration yields a server-side preview source', async t => {
+  const state = fixture(t);
+  const first: ImportProgress = await (await start(file)).json();
+  const part = await continueImport(state.actor, first.ticket, 'bytes 0-'+(chunk-1)+'/'+file.size, source.subarray(0,chunk));
+  assert.ok('ticket' in part && !('previewSource' in part));
+  assert.equal(state.row, null);
+  const final = await continueImport(state.actor, part.ticket,
+    'bytes '+chunk+'-'+(file.size-1)+'/'+file.size, source.subarray(chunk));
+  assert.ok('item' in final && final.previewSource);
+  assert.equal(final.previewSource.id, final.item.assetId);
+  assert.equal(final.previewSource.checksum, 'storage-checksum');
+  assert.equal(final.previewSource.drive_file_id, 'drive-media');
+  assert.equal(final.previewSource.file_size, file.size);
+  assert.equal(final.previewSource.duration_seconds, file.frames/30);
+  assert.equal(final.previewSource.mime_type, 'video/webm');
+  const retry = await continueImport(state.actor, part.ticket, 'bytes */'+file.size, Buffer.alloc(0));
+  assert.deepEqual(retry, { item: final.item, previewSource: null });
+});
+
+test('import preview reads require Studio access and accept only bounded asset IDs', async t => {
+  const state = fixture(t);
+  assert.equal((await GET(new NextRequest(url))).status, 401);
+  const read = (ids: string) => GET(new NextRequest(url+'?ids='+encodeURIComponent(ids), { headers: { cookie } }));
+  state.apps = [];
+  assert.equal((await read(randomUUID())).status, 403);
+  state.apps = ['content'];
+  for (const invalid of ['', 'reel-preview/v1/video.mp4', Array.from({length:41},()=>randomUUID()).join(',')]) {
+    assert.equal((await read(invalid)).status, 400);
+  }
+  assert.equal(state.calls, 0);
+});
+
+test('unsaved import preview checks deduplicate, batch and ignore unrequested objects', async t => {
+  const ids = Array.from({length:41},()=>randomUUID());
+  const calls: string[][] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    const target = new URL(input,origin);
+    assert.equal(target.pathname, path);
+    assert.equal(init.cache,'no-store');
+    const requested = target.searchParams.get('ids')!.split(',');
+    calls.push(requested);
+    return Response.json({
+      media: { [requested[0]]: 'video', other: 'ignore' },
+      posters: { [requested[0]]: 'poster', other: 'ignore' },
+    });
+  });
+  const result = await getImportPreviews([...ids,ids[0]], new AbortController().signal);
+  assert.deepEqual(calls, [ids.slice(0,40),ids.slice(40)]);
+  assert.deepEqual(result, {
+    media: { [ids[0]]:'video', [ids[40]]:'video' },
+    posters: { [ids[0]]:'poster', [ids[40]]:'poster' },
+  });
 });
 
 test('format checks reject mislabeled executable and text content and distinguish AVIF from video', () => {
