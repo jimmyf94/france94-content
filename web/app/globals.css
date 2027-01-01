@@ -1,5 +1,13 @@
 @import 'tailwindcss';
 
+@media (max-width: 940px), (pointer: coarse) {
+  html:has([data-studio-root]), body:has([data-studio-root]) {
+    overscroll-behavior-y: none;
+    min-height: 0;
+  }
+  [data-studio-root] { overscroll-behavior-y: none; }
+}
+
 :root {
   --bg: #09090b;
   --surface: #111113;

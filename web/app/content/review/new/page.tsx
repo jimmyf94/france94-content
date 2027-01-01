@@ -1,6 +1,8 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { clipFrames, timelineFrames, TIMELINE_FPS, type TimelineSource } from '@fr94/reel-timeline';
 import { newReelTimeline } from '@/lib/new-reel';
 import { assetImageStillUrl, assetVideoPosterUrl } from '@/lib/asset-media-urls';
@@ -9,6 +11,7 @@ import { TimelineLibrary } from '../TimelineLibrary';
 import css from './NewReel.module.css';
 
 export default function NewReel() {
+  const router=useRouter();
   const [title,setTitle]=useState('');
   const [shots,setShots]=useState<TimelineSource[]>([]);
   const [library,setLibrary]=useState(false);
@@ -31,12 +34,12 @@ export default function NewReel() {
         body:JSON.stringify({title:title.trim(),assetIds:shots.map(s=>s.assetId)})});
       const result=await response.json().catch(()=>null);
       if(!response.ok||!result?.id)throw new Error(result?.error||'Could not create your draft.');
-      window.location.assign('/content/review/'+encodeURIComponent(result.id)+'/edit');
+      router.replace('/content/review/'+encodeURIComponent(result.id)+'/edit');
     }catch(e){setError((e as Error).message);setBusy(false);}
   }
   return <main className={css.page}>
     <section className={css.content}>
-      <a href="/content/review">‹ Review</a>
+      <Link href="/content/review" prefetch={false}>‹ Review</Link>
       <header><h1>New Reel</h1><span>9 : 16 · 1080 × 1920 · 30 fps</span></header>
       <label>Reel title<input value={title} disabled={busy} maxLength={160} placeholder="Untitled Reel"
         onChange={e=>setTitle(e.target.value)}/></label>

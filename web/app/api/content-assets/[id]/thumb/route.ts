@@ -5,6 +5,8 @@ import {
   getCachedAssetImageThumb,
 } from '@/lib/asset-image-thumb-cache';
 import { isImageMime } from '@/lib/asset-media-urls';
+import { assetThumbnailBucketName } from '@/lib/asset-thumbnail-storage';
+import { redirectToSignedStorageObject } from '@/lib/storage-signed-url-redirect';
 import { getDriveClient } from '@/lib/google-drive-server';
 import { assertReviewAuthorized } from '@/lib/review-auth';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
@@ -26,7 +28,7 @@ export async function GET(
   const supabase = getSupabaseServiceRole();
   const { data: row, error: dbErr } = await supabase
     .from('content_assets')
-    .select('id, drive_file_id, mime_type, media_type')
+    .select('id, drive_file_id, mime_type, media_type, thumbnail_path')
     .eq('id', id)
     .maybeSingle();
 
@@ -60,6 +62,14 @@ export async function GET(
           'Cache-Control': 'private, max-age=86400',
         },
       });
+    }
+
+    const objectPath = row.thumbnail_path?.trim();
+    if (objectPath) {
+      const redirect = await redirectToSignedStorageObject({
+        supabase, objectPath, bucket: assetThumbnailBucketName(), logPrefix: '[asset thumb]',
+      }).catch(() => null);
+      if (redirect?.status === 307) return redirect;
     }
 
     const drive = await getDriveClient();

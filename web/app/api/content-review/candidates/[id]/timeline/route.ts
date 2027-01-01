@@ -7,17 +7,29 @@ import { POST_CANDIDATE_DETAIL_COLUMNS } from '@/lib/post-candidate-api-columns'
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
 import { checkTimelineSources, TimelineError } from '@/lib/timeline-assets';
 import { asTimeline, loadTimelineReel, timelineFailure, timelineState } from '@/lib/timeline-server';
-import { reelResponse, reviewAccess, type ReelContext } from '@/lib/weekly-reels-server';
+import { initialJob, playbackAssets, queuePreviewBuild, withDeadline } from '@/lib/timeline-playback';
+import { reelResponse, reviewAccess, reviewActor, type ReelContext } from '@/lib/weekly-reels-server';
 
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest, { params }: ReelContext) {
   const { id } = await params;
-  const denied = await reviewAccess(req, id);
-  if (denied) return denied;
+  const actor = await reviewActor(req, id);
+  if (actor instanceof Response) return actor;
   try {
     const db = getSupabaseServiceRole();
-    return reelResponse(await timelineState(db, await loadTimelineReel(db, id)));
+    const row=await loadTimelineReel(db,id);
+    const state=await timelineState(db,row);
+    if(req.nextUrl.searchParams.get('previews')==='1'){
+      const empty={media:{},posters:{}};
+      return reelResponse(state.locked?empty:await withDeadline(playbackAssets(db,state.timeline),empty));
+    }
+    if(state.locked)return reelResponse(state);
+    const [job,assets]=await Promise.all([
+      withDeadline(initialJob(db,id,row.reel_instructions),undefined),
+      withDeadline(playbackAssets(db,state.timeline),{media:{},posters:{}}),
+    ]);
+    return reelResponse({...state,title:row.title,viewer:actor.id,job,assets});
   } catch (e) { return timelineFailure(e); }
 }
 
@@ -78,6 +90,7 @@ export async function PATCH(req: NextRequest, { params }: ReelContext) {
       : invalidate.is(revision, null);
     const { error: jobError } = await invalidate;
     if (jobError) console.warn('[timeline] stale job invalidation', jobError.message);
+    queuePreviewBuild(timeline,state.timeline);
     return reelResponse({ ...state, timeline, timelineRevision, timelineEdited: true, candidate });
   } catch (e) { return timelineFailure(e); }
 }

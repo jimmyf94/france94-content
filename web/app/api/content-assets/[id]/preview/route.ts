@@ -45,6 +45,7 @@ export async function GET(
       { fileId, alt: 'media', supportsAllDrives: true },
       {
         responseType: 'stream',
+        signal: req.signal,
         headers: range ? { Range: range } : {},
       },
     );
@@ -82,13 +83,18 @@ export async function GET(
     }
     req.signal.addEventListener('abort', onAbort, { once: true });
     nodeStream.once('close', () => req.signal.removeEventListener('abort', onAbort));
-
-    const webStream = Readable.toWeb(nodeStream);
+    // In object-count mode a 64 KiB highWaterMark can otherwise queue
+    // 65,536 chunks. Apply backpressure in bytes on slow mobile links.
+    const webStream = Readable.toWeb(nodeStream, {
+      strategy: { highWaterMark: 256 * 1024, size: chunk => chunk.byteLength },
+    });
 
     return new NextResponse(webStream as unknown as BodyInit, { status, headers });
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    console.error('[asset preview stream]', msg);
-    return NextResponse.json({ error: msg }, { status: 502 });
+    if (req.signal.aborted) return new NextResponse(null, {status:499});
+    const status = (e as {response?:{status?:number}})?.response?.status;
+    if (status === 416) return new NextResponse(null, {status});
+    console.error('[asset preview stream]', status ?? 'unavailable');
+    return NextResponse.json({ error: 'Could not load preview.' }, { status: 502 });
   }
 }

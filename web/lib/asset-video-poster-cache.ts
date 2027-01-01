@@ -51,21 +51,19 @@ export async function generateAssetVideoPoster(
     if (again) return again;
 
     // The timeline and picker can ask for many posters at once. Use Drive's
-    // preview before fetching a whole video for local frame extraction.
-    const jpeg = await withPosterGenerationSlot(async () => {
-      const link = await getDriveFileThumbnailLink(drive, driveFileId);
-      if (link) {
-        const preview = await fetchDriveThumbnailJpeg(link, 800);
-        if (preview) return preview;
-      }
-      return withDriveRetry(() =>
+    // preview before fetching a video prefix for local frame extraction.
+    const link = await getDriveFileThumbnailLink(drive, driveFileId);
+    // Do not queue small CDN thumbnails behind FFmpeg jobs.
+    const preview = link ? await fetchDriveThumbnailJpeg(link, 448) : null;
+    const jpeg = preview ?? await withPosterGenerationSlot(() =>
+      withDriveRetry(() =>
         extractDriveVideoPosterJpeg(drive, driveFileId, {
           mimeType: params.mimeType,
           name: params.name,
-          maxWidth: 800,
+          maxWidth: 448,
         }),
-      );
-    });
+      ),
+    );
 
     if (jpeg && jpeg.length > 0) {
       setCachedAssetPoster(assetId, jpeg);
@@ -77,6 +75,7 @@ export async function generateAssetVideoPoster(
 }
 
 type WarmRow = Pick<AssetListRow, 'id' | 'drive_file_id' | 'mime_type' | 'media_type'> & {
+  thumbnail_link?: string | null;
   final_filename?: string | null;
   current_filename?: string | null;
   original_filename?: string | null;
@@ -98,6 +97,7 @@ export function warmAssetVideoPosters(drive: drive_v3.Drive, rows: WarmRow[]): v
   let warmed = 0;
   for (const row of rows) {
     if (warmed >= MAX_WARM_ASSET_VIDEOS) break;
+    if (row.thumbnail_link) continue;
     const mime = row.mime_type ?? (row.media_type === 'video' ? 'video/mp4' : '');
     if (!isVideoMime(mime)) continue;
     const driveFileId = row.drive_file_id?.trim();

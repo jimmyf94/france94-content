@@ -285,31 +285,15 @@ export function ContentNav() {
         if (!cancelled) setScheduleCount(0);
       }
     };
-    void loadCount();
+    const timer=window.setTimeout(()=>void loadCount(),1400);
     const onQueueChanged = () => void loadCount();
     window.addEventListener(SCHEDULE_QUEUE_CHANGED_EVENT, onQueueChanged);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
       window.removeEventListener(SCHEDULE_QUEUE_CHANGED_EVENT, onQueueChanged);
     };
   }, [pathname]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch('/api/content-review/pipeline', { credentials: 'include' });
-        const json = await readJsonResponse<{ auto_ingest_enabled?: boolean }>(res);
-        if (!res.ok || cancelled) return;
-        setPipelineOn(Boolean(json.auto_ingest_enabled));
-      } catch {
-        if (!cancelled) setPipelineOn(null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     const onState = (event: Event) => {
@@ -353,6 +337,7 @@ export function ContentNav() {
               const active = isTabActive(pathname, tab.href);
               return (
                 <Link
+                  prefetch={false}
                   key={tab.href}
                   href={tab.href}
                   aria-current={active ? 'page' : undefined}
@@ -397,7 +382,7 @@ export function ContentNav() {
               + New Reel
             </Link>
           )}
-          <IngestQueueControl />
+          <IngestQueueControl onEnabled={setPipelineOn}/>
           {showReviewToolbar && (
             <div className="hidden shrink-0 items-center gap-1 lg:flex">
               <button

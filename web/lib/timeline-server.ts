@@ -7,6 +7,7 @@ import { reelResponse } from './weekly-reels-server';
 
 type ReelRow = {
   id: string;
+  title?: string | null;
   status: string;
   post_type: string;
   publishing_job_id: string | null;
@@ -29,7 +30,7 @@ export function timelineLock(row: Pick<ReelRow, 'publishing_job_id' | 'ready_to_
 
 export async function loadTimelineReel(db: SupabaseClient, id: string): Promise<ReelRow> {
   const { data, error } = await db.from('post_candidates')
-    .select('id,status,post_type,publishing_job_id,ready_to_publish_at,source_asset_ids,reel_instructions,updated_at')
+    .select('id,title,status,post_type,publishing_job_id,ready_to_publish_at,source_asset_ids,reel_instructions,updated_at')
     .eq('id', id).maybeSingle();
   if (error) throw error;
   if (!data) throw new TimelineError('Reel not found.', 404);

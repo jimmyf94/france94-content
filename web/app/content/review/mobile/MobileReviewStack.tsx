@@ -17,6 +17,7 @@ import { FilterForm, type ReviewFilters } from '../FilterDrawer';
 import { hasActiveReviewFilters, IconFilter } from '../FilterToggleButton';
 import { MainMediaPreview } from '../MainMediaPreview';
 import { ReviewMediaTrashButton } from '../ReviewMediaTrashButton';
+import { visibleReviewSlide } from '../reviewMedia';
 import { PostTypeBadge } from '../PostTypeBadge';
 import { ScoreStrip } from '../ScoreStrip';
 import { CaptionTab } from '../tabs/CaptionTab';
@@ -118,6 +119,8 @@ export function MobileReviewStack({
   onSwipeNext,
   onSwipePrev,
   media,
+  showSources,
+  onToggleSources,
   onRegisterActivateStream,
   firstThumbnailById = {},
   onCandidateUpdated,
@@ -170,6 +173,8 @@ export function MobileReviewStack({
   onSwipeNext: () => void;
   onSwipePrev: () => void;
   media: CandidateMediaState;
+  showSources: boolean;
+  onToggleSources: () => void;
   onRegisterActivateStream?: (activate: () => void) => void;
   firstThumbnailById?: Readonly<Record<string, string | null>>;
   onCandidateUpdated?: (c: PostCandidate) => void;
@@ -271,6 +276,8 @@ export function MobileReviewStack({
           onSwipeNext={onSwipeNext}
           onSwipePrev={onSwipePrev}
           media={media}
+          showSources={showSources}
+          onToggleSources={onToggleSources}
           onRegisterActivateStream={onRegisterActivateStream}
           onCandidateUpdated={onCandidateUpdated}
           onVariantCreated={onVariantCreated}
@@ -390,6 +397,8 @@ function MobileCandidateView({
   onSwipeNext,
   onSwipePrev,
   media,
+  showSources,
+  onToggleSources,
   onRegisterActivateStream,
   onCandidateUpdated,
   onVariantCreated,
@@ -416,6 +425,8 @@ function MobileCandidateView({
   onSwipeNext: () => void;
   onSwipePrev: () => void;
   media: CandidateMediaState;
+  showSources: boolean;
+  onToggleSources: () => void;
   onRegisterActivateStream?: (activate: () => void) => void;
   onCandidateUpdated?: (c: PostCandidate) => void;
   onVariantCreated?: (c: PostCandidate) => void;
@@ -441,8 +452,8 @@ function MobileCandidateView({
     !!regenerating ||
     (candidate.status === 'needs_rewrite' && !notesNonEmpty);
   const { files, loading, error } = media;
-  const firstVideoIdx = files.findIndex((f) => f.mimeType.startsWith('video/'));
-  const canDetachSource = (candidate.source_asset_ids?.length ?? 0) > 0;
+  const isReel = candidate.post_type === 'reel';
+  const canDetachSource = !!candidate.review_drive_folder_id && (candidate.source_asset_ids?.length ?? 0) > 0;
 
   const carouselRef = useRef<HTMLDivElement | null>(null);
   const [assetIndex, setAssetIndex] = useState(0);
@@ -452,12 +463,12 @@ function MobileCandidateView({
     setAssetIndex(0);
     const el = carouselRef.current;
     if (el) el.scrollLeft = 0;
-  }, [candidate.id]);
+  }, [candidate.id, showSources, loading]);
 
   const onCarouselScroll = () => {
     const el = carouselRef.current;
     if (!el || el.clientWidth === 0) return;
-    const idx = Math.round(el.scrollLeft / el.clientWidth);
+    const idx = visibleReviewSlide(el.scrollLeft, el.clientWidth, files.length);
     setAssetIndex((prev) => (prev === idx ? prev : idx));
   };
 
@@ -468,16 +479,18 @@ function MobileCandidateView({
 
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.touches[0];
-    if (!t) return;
+    if (!t || e.touches.length !== 1) { touchStart.current = null; return; }
     const target = e.target as HTMLElement | null;
-    const insideAssets = !!target?.closest('[data-mobile-assets]');
+    const insideAssets = !!target?.closest(
+      '[data-mobile-assets],video,audio,input,textarea,select,button,a,[role="slider"],[contenteditable]',
+    );
     touchStart.current = { x: t.clientX, y: t.clientY, insideAssets };
   };
 
   const onTouchEnd = (e: React.TouchEvent) => {
     const start = touchStart.current;
     touchStart.current = null;
-    if (!start) return;
+    if (!start || e.touches.length) return;
     if (start.insideAssets) return;
     const tag = document.activeElement?.tagName ?? '';
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -499,7 +512,8 @@ function MobileCandidateView({
 
   return (
     <div
-      className="scrollbar-thin flex flex-1 flex-col overflow-y-auto"
+      className="scrollbar-thin flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain [&>section]:shrink-0"
+      onTouchCancel={() => { touchStart.current = null; }}
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}
     >
@@ -518,15 +532,21 @@ function MobileCandidateView({
           reviewDriveFolderUrl={candidate.review_drive_folder_url}
           onRefreshQueue={onRefreshQueue}
         />
-        {candidate.post_type === 'reel' && (
-          <ProductionJobCard
-            key={candidate.id}
-            candidate={candidate}
-            media={media}
-            onVariantCreated={onVariantCreated}
-            onCandidateUpdated={onCandidateUpdated}
-            onRemoveReviewAsset={onRemoveReviewAsset}
-          />
+        {isReel && (
+          <div data-mobile-assets>
+            <ProductionJobCard
+              key={candidate.id}
+              candidate={candidate}
+              videoRef={videoRef}
+              onVariantCreated={onVariantCreated}
+              onCandidateUpdated={onCandidateUpdated}
+              onRemoveReviewAsset={onRemoveReviewAsset}
+            />
+            <button type="button" className="cockpit-btn-secondary w-full py-2 text-sm"
+              aria-expanded={showSources} onClick={onToggleSources}>
+              {showSources ? 'Hide source clips' : 'View source clips'}
+            </button>
+          </div>
         )}
         {candidate.hook && (
           <p className="text-sm leading-relaxed text-[var(--muted)]">{candidate.hook}</p>
@@ -552,7 +572,7 @@ function MobileCandidateView({
         )}
       </section>
 
-      <section data-mobile-assets className="relative bg-[var(--bg)]">
+      {(!isReel || showSources) && <section data-mobile-assets className="relative bg-[var(--bg)]">
         {loading && (
           <p className="py-12 text-center text-sm text-[var(--muted)]">Loading media…</p>
         )}
@@ -569,7 +589,7 @@ function MobileCandidateView({
             <div
               ref={carouselRef}
               onScroll={onCarouselScroll}
-              className="scrollbar-thin flex w-full snap-x-mandatory overflow-x-auto"
+              className="scrollbar-thin flex w-full snap-x-mandatory overflow-x-auto overscroll-x-contain"
             >
               {files.map((f, i) => {
                 const showTrash = !!onRemoveReviewAsset && canDetachSource;
@@ -581,15 +601,16 @@ function MobileCandidateView({
                     {showTrash && (
                       <ReviewMediaTrashButton file={f} onRemove={onRemoveReviewAsset} />
                     )}
-                    <MainMediaPreview
-                      file={f}
-                      candidateId={candidate.id}
-                      videoRef={i === firstVideoIdx ? videoRef : undefined}
-                      onRegisterActivateStream={
-                        i === firstVideoIdx ? onRegisterActivateStream : undefined
-                      }
-                      compact
-                    />
+                    {i === assetIndex && (
+                      <MainMediaPreview
+                        file={f}
+                        candidateId={candidate.id}
+                        fromReviewFolder={Boolean(candidate.review_drive_folder_id)}
+                        videoRef={isReel ? undefined : videoRef}
+                        onRegisterActivateStream={isReel ? undefined : onRegisterActivateStream}
+                        compact
+                      />
+                    )}
                   </div>
                 );
               })}
@@ -601,7 +622,7 @@ function MobileCandidateView({
             )}
           </>
         )}
-      </section>
+      </section>}
 
       <section className="space-y-3 px-4 py-4">
         <CaptionTab candidate={candidate} onCandidateUpdated={onCandidateUpdated} />

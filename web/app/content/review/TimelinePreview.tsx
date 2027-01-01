@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { mediaStyle, TimelineTransform, type TransformChange } from './TimelineTransform';
 import { centered } from '@/lib/reel-insert';
+import { RenderedPreview } from './RenderedPreview';
 import { clipAt, clipFrames, timelineFrames, TIMELINE_FPS as FPS, type ReelTimeline, type TimelineOverlay } from '@fr94/reel-timeline';
 import css from './TimelineEditor.module.css';
 import { useCaptionImages } from './useCaptionImages';
@@ -24,11 +25,18 @@ function Title({cue,visible,image,editing}: {
 }
 
 type Ready = (id:string,ready:boolean,ratio?:number)=>void;
-function Media({ file, active, play, frame, volume, audio, onError, onReady, mediaId, style }: {
+function Media({ file, active, play, frame, volume, audio, onError, onReady, mediaId, style, source, poster }: {
+  source?:string; poster?:string;
   file:string; active:boolean; play:boolean; frame:number; volume:number; audio?:boolean;
   onError: (message:string) => void; onReady?:Ready; mediaId?:string; style?:CSSProperties;
 }) {
   const node = useRef<HTMLMediaElement|null>(null);
+  const attach=useCallback((el:HTMLMediaElement|null)=>{node.current=el;},[]);
+  const [fallback,setFallback]=useState(false);
+  // Keep the current shot uninterrupted when the background worker finishes.
+  // Media is keyed by shot and file, so the next mount picks up the new URL.
+  const [initialSource]=useState(source);
+  const url=(!fallback && initialSource)||previewUrl(file);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const time = frame / FPS;
@@ -36,7 +44,16 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady, med
     const el=node.current;
     if(mediaId)onReady?.(mediaId,ok,el instanceof HTMLVideoElement && el.videoHeight ? el.videoWidth/el.videoHeight:undefined);
   },[onReady,mediaId]);
-  useLayoutEffect(()=>()=>{ready(false);},[ready]);
+  useLayoutEffect(()=>{
+    const el=node.current!;
+    el.src=url;
+    return ()=>{
+      ready(false);
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    };
+  },[url,ready]);
   useEffect(() => {
     if (failed && active) onError('Media could not load. Check the source or replace the shot.');
   },[failed,active,onError]);
@@ -46,39 +63,72 @@ function Media({ file, active, play, frame, volume, audio, onError, onReady, med
     el.volume = volume;
     el.muted = volume === 0;
     if (!active || !play) el.pause();
-    if (loaded && Math.abs(el.currentTime - time) > (active && play && !el.paused ? 0.13 : 0.012)) {
-      el.currentTime = time;
+    if(!loaded)return;
+    const seek=()=>{
+      if(Math.abs(el.currentTime-time)>(active && play && !el.paused ? 0.13 : 0.012))el.currentTime=time;
+    };
+    if(!el.seeking){seek();return;}
+    if(!play){
+      el.addEventListener('seeked',seek,{once:true});
+      return ()=>el.removeEventListener('seeked',seek);
     }
   },[time,active,loaded,volume,play]);
   useEffect(() => {
     const el = node.current;
     if (!el || !active) return;
     if (failed) { ready(false); return; }
-    ready(loaded && el.readyState>=2);
+    // On mobile preload can be ignored. A play gesture must be able to
+    // initiate the first load even before metadata or canplay is available.
     if (!play) return;
     let cancelled = false;
     el.play().catch(e => {
       if (!cancelled && e.name !== 'AbortError') onError('Playback paused. Press play to retry or check this file.');
     });
     return () => { cancelled = true; el.pause(); };
-  },[active,play,failed,loaded,onError,ready]);
+  },[active,play,failed,url,onError,ready]);
   const attrs = {
-    src:previewUrl(file), preload:'auto', ref:(e: HTMLMediaElement|null) => { node.current = e; },
-    onLoadedMetadata: () => setLoaded(true), onError: () => setFailed(true),
+    preload:'auto', ref:attach,
+    onLoadedMetadata: () => setLoaded(true),
+    onLoadedData: () => ready(true),
+    onError: () => {
+      if(initialSource&&!fallback){setLoaded(false);setFallback(true);}
+      else setFailed(true);
+    },
     onCanPlay: () => ready(true),
-    onSeeked: () => ready(true),
+    onSeeked: () => ready((node.current?.readyState??0)>=2),
     onPlaying: () => ready(true),
     onWaiting: () => ready(false),
   };
   return audio ? <audio {...attrs} /> :
-    <video {...attrs} playsInline muted={volume===0} style={{...style,visibility:active?'visible':'hidden'}} />;
+    <video {...attrs} poster={poster} playsInline muted={volume===0} style={{...style,visibility:active?'visible':'hidden'}} />;
 }
 
-export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, onError, muted, selectedId, onBoxResize, onTransform }: {
+type PreviewProps = {
+  sources?:Record<string,string>; renderedUrl?:string; poster?:string;
   timeline: ReelTimeline; frame: number; playing: boolean; onFrame: (frame:number)=>void;
   onPause:()=>void; onError:(message:string)=>void; muted:boolean;
   selectedId:string; onBoxResize:ResizeBox; onTransform:TransformChange;
-}) {
+};
+
+export function TimelinePreview(props:PreviewProps) {
+  const {timeline,frame,playing,selectedId,onTransform,renderedUrl}=props;
+  const [failed,setFailed]=useState<string>();
+  const fail=useCallback(()=>setFailed(renderedUrl),[renderedUrl]);
+  const {item,local}=clipAt(timeline,frame);
+  // Use the source compositor for precise layer handles, live edits and any
+  // stale or failed export. No hidden source players behind the finished MP4.
+  const handles=!playing && (item.transform?.fit==='contain' || item.overlays.some(o=>
+    o.id===selectedId && (o.video || o.kind==='text') && o.start<=local && local<o.end));
+  const rendered=renderedUrl && renderedUrl!==failed && !handles;
+  return <div className={css.screen} aria-label="Reel preview">
+    {rendered?<RenderedPreview key={renderedUrl} {...props} url={renderedUrl} frames={timelineFrames(timeline)} onFail={fail}/>
+      :<LivePreview {...props}/>}
+    {!playing && selectedId===item.id && item.transform?.fit!=='contain' &&
+      <TimelineTransform key={item.id} shot value={item.transform??centered} onChange={onTransform}/>}
+  </div>;
+}
+
+function LivePreview({ timeline, frame, playing, onFrame, onPause, onError, muted, selectedId, onBoxResize, onTransform, sources, poster }:PreviewProps) {
   const { item, index, local } = clipAt(timeline, frame);
   const [media,setMedia]=useState<Record<string,number>>({});
   const setReady=useCallback<Ready>((id,ready,ratio)=>{
@@ -99,13 +149,14 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
     }
   }
   // Limit preloads to avoid starving active streams on slow connections.
-  const upcoming=[...videos.values()].filter(v=>v.elapsed<0 && v.elapsed>-FPS*2)
-    .sort((a,b)=>b.elapsed-a.elapsed).slice(0,2);
+  const upcoming=playing?[...videos.values()].filter(v=>v.elapsed<0 && v.elapsed>-FPS)
+    .sort((a,b)=>b.elapsed-a.elapsed).slice(0,1):[];
   const active=[...videos.values()].filter(v=>v.elapsed>=0);
   const selectedVideo=active.find(({cue})=>cue.id===selectedId)?.cue;
   const shotKey=item.id+item.assetId;
   const buffering = (item.kind==='video' && !media[shotKey]) || active.some(({cue})=>!media[cue.id+cue.assetId]);
   const blocked = buffering || captions.pending;
+  const lookahead=playing && !blocked && clipFrames(item)-local<=FPS*2 ? 2 : 1;
   useEffect(() => {
     if (!playing || blocked) return;
     const initial = now.current, started = performance.now();
@@ -119,29 +170,30 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
     timer = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(timer);
   },[playing,blocked,length,onFrame,onPause]);
-  return <div className={css.screen} aria-label="Reel preview">
-    {timeline.clips.slice(index,index+2).map((clip,i) => clip.kind==='image'
+  return <>
+    {timeline.clips.slice(index,index+lookahead).map((clip,i) => clip.kind==='image'
       ? <img key={clip.id+clip.assetId} src={previewUrl(clip.assetId)} alt="" style={{...mediaStyle(clip.transform),visibility:i?'hidden':'visible'}}
           onLoad={e=>setReady(clip.id+clip.assetId,true,e.currentTarget.naturalWidth/e.currentTarget.naturalHeight)}
           onError={() => { if (!i) onError('Could not load this image.'); }}/>
-      : <Media key={clip.id+clip.assetId} file={clip.assetId} active={!i}
+      : <Media key={clip.id+clip.assetId} file={clip.assetId} active={!i} source={sources?.[clip.assetId]} poster={!i?poster:undefined}
           mediaId={clip.id+clip.assetId} style={mediaStyle(clip.transform)}
-          frame={clip.inFrame+(i?0:Math.min(local,clipFrames(clip)-1))} play={playing&&!i&&!blocked}
+          frame={clip.inFrame+(i?0:Math.min(local,clipFrames(clip)-1))} play={playing&&!i&&(!blocked||!media[shotKey])}
           volume={muted?0:clip.volume} onReady={setReady} onError={onError} />)}
     {active.concat(upcoming).map(({cue,elapsed})=>{
       const v=cue.video!, key=cue.id+cue.assetId;
-      return <Media key={key} mediaId={key} file={cue.assetId!} active={elapsed>=0}
-        frame={v.inFrame+Math.max(0,elapsed)} play={playing&&!blocked&&elapsed>=0}
+      return <Media key={key} mediaId={key} file={cue.assetId!} source={sources?.[cue.assetId!]} active={elapsed>=0}
+        frame={v.inFrame+Math.max(0,elapsed)} play={playing&&elapsed>=0&&(!blocked||!media[key])}
         style={{...mediaStyle({...v,fit:'contain'}),opacity:v.opacity}}
         volume={muted?0:v.volume} onReady={setReady} onError={onError} />;
     })}
-    {timeline.audio.filter(a=>a.end>frame && a.start<frame+FPS*2).map(a=>
-      <Media audio key={a.id+a.assetId} file={a.assetId} active={frame>=a.start}
+    {playing&&!muted&&timeline.audio.filter(a=>a.volume>0 && a.end>frame && a.start<frame+FPS/2).map(a=>
+      <Media audio key={a.id+a.assetId} file={a.assetId} source={sources?.[a.assetId]} active={frame>=a.start}
         play={playing&&!blocked} frame={a.inFrame+Math.max(0,frame-a.start)}
         volume={muted?0:a.volume} onError={onError} />)}
-    {timeline.clips.slice(index,index+2).flatMap((clip,i)=>clip.overlays.map(o=>{
+    {timeline.clips.slice(index,index+lookahead).flatMap((clip,i)=>clip.overlays.map(o=>{
       const visible = i===0 && local>=o.start && local<o.end;
       if (o.video) return null;
+      if (!visible && (!playing || o.kind!=='graphic' || o.end<=(i?0:local) || o.start+(i?clipFrames(item):0)>local+FPS)) return null;
       if (o.kind==='gradient') return <GradientPreview key={clip.id+':'+o.id} cue={o} visible={visible}/>;
       const offset = Math.max(0, (o.enterFrames ?? 0) - (local-o.start)) * 4.73;
       if (o.kind==='graphic' && o.assetId) {
@@ -157,12 +209,12 @@ export function TimelinePreview({ timeline, frame, playing, onFrame, onPause, on
     }))}
     {selected && !captions.error && <TimelineTextBox key={selected.id} width={selected.boxWidth??920}
       image={captions.get(selected)} onResize={onBoxResize}/>}
-    {!playing && selectedId===item.id && <TimelineTransform key={item.id} shot value={item.transform??centered}
+    {!playing && selectedId===item.id && item.transform?.fit==='contain' && <TimelineTransform key={item.id} shot value={item.transform}
       ratio={media[shotKey]} onChange={onTransform}/>}
     {!playing && selectedVideo?.video && <TimelineTransform key={selectedVideo.id} shot={false}
       value={{...selectedVideo.video,fit:'contain'}} ratio={media[selectedVideo.id+selectedVideo.assetId]} onChange={onTransform}/>}
     {buffering && <span className={css.buffer}>Loading footage…</span>}
     {!buffering && captions.pending && <span className={css.fontStatus} role="status">
       {captions.error || 'Drawing title…'}</span>}
-  </div>;
+  </>;
 }

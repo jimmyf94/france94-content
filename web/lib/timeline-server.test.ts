@@ -17,6 +17,7 @@ import { PATCH as decide } from '../app/api/content-review/candidates/[id]/route
 import { asTimelineAsset, validateTimelineAssets, type TimelineAsset } from './timeline-assets';
 import { encodeTimelineAudio, MAX_AUDIO_BYTES } from './timeline-audio';
 import { fromOriginalSources, timelineLock, timelineState } from './timeline-server';
+import { withDeadline } from './timeline-playback';
 
 const videoId = randomUUID();
 const v = {
@@ -147,7 +148,7 @@ function fixture(t: TestContext, extraSources: (typeof v)[] = []) {
   });
   const timeline = fromOriginalSources({}, [videoId], assets);
   const row = {
-    ...unlocked, id, post_type: 'reel', source_asset_ids: [videoId], updated_at: '2026-12-30T00:00:00Z',
+    ...unlocked, id, title: 'Reel', post_type: 'reel', source_asset_ids: [videoId], updated_at: '2026-12-30T00:00:00Z',
     reel_instructions: { timeline, timelineRevision: randomUUID(), timelineEdited: false, note: 'preserve' },
   };
   const job = {
@@ -167,6 +168,11 @@ function fixture(t: TestContext, extraSources: (typeof v)[] = []) {
     if (path === '/rest/v1/post_candidates') return Response.json([{ ...row, ...body }]);
     if (path === '/rest/v1/content_assets') return Response.json([v, ...extraSources]);
     if (path === '/rest/v1/production_jobs') return Response.json([job]);
+    if (path === '/storage/v1/object/sign/asset-thumbnails') {
+      return Response.json(body.paths.map((path:string) => path.endsWith('.jpg')
+        ? { path, error: 'Object not found', signedURL: null }
+        : { path, error: null, signedURL: '/object/sign/asset-thumbnails/' + path + '?token=test' }));
+    }
     throw new Error('Unexpected request');
   });
   return { calls, row, job, timeline, timelineRevision: row.reel_instructions.timelineRevision };
@@ -184,6 +190,33 @@ test('timeline reads require a session, reject cross-origin writes, and search h
   const results = await search(request(undefined, 'GET', '/timeline/assets?type=video&q=shot'), ctx);
   assert.deepEqual((await results.json()).items, [video]);
   assert.equal(calls.at(-1)?.query.get('media_type'), 'eq.video');
+});
+
+test('editor boots with one matching export, and signs only current media in a single batch', async t => {
+  const { calls, job, timelineRevision } = fixture(t, [{...v,id:randomUUID()}]);
+  const state = await (await GET(request(),ctx)).json();
+  assert.equal(state.title, 'Reel');
+  assert.equal(state.job.output_video_url, job.output_video_url);
+  assert.deepEqual(state.job.reel_specification, {timelineRevision});
+  const signing = calls.filter(c => c.path.includes('/object/sign/'));
+  assert.equal(signing.length, 1);
+  assert.equal((signing[0].body.paths as string[]).length, 2);
+  assert.deepEqual(Object.keys(state.assets.media), [videoId]);
+  assert.match(state.assets.media[videoId], /reel-preview\/v1\/.*\.mp4\?token=test$/);
+  assert.deepEqual(state.assets.posters, {});
+  assert.ok(!JSON.stringify(state).includes('drive_file_id'));
+  const refresh=await GET(request(undefined,'GET','/timeline?previews=1'),ctx);
+  assert.deepEqual(await refresh.json(),state.assets);
+  job.render_strategy = 'legacy';
+  assert.equal((await (await GET(request(),ctx)).json()).job, null);
+  job.render_strategy = 'ffmpeg-timeline-v1';
+  job.reel_specification.timelineRevision = randomUUID();
+  assert.equal((await (await GET(request(),ctx)).json()).job, null);
+});
+
+test('the editor can use the original when an optional preview lookup fails or stalls', async () => {
+  assert.equal(await withDeadline(Promise.reject(new Error('unavailable')), 'original'), 'original');
+  assert.equal(await withDeadline(new Promise<string>(()=>{}), 'original', 5), 'original');
 });
 
 test('a save compares the current revision, keeps original sources, and invalidates the old export', async t => {

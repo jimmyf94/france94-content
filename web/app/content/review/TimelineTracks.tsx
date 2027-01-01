@@ -24,7 +24,7 @@ type Props = {
   onLayerEdit: LayerEdit;
   onLayerPreview?: LayerEdit;
   onLayerCancel?: () => void;
-  posterUrl: (assetId: string) => string;
+  posterUrl: (assetId: string) => string | undefined;
 };
 
 type Shot = { clip: TimelineClip; start: number; end: number; index: number };
@@ -399,13 +399,14 @@ export function TimelineTracks({
                 const widthPx = (to - from) * pixels;
                 const floating = moving?.shot.clip.id === clip.id;
                 const label = clip.name.replace(/\.[a-z0-9]{2,5}$/i, '');
+                const poster = posterUrl(clip.assetId);
                 return (
                   <div className={styles.shot} key={clip.id} data-selected={selected} data-drag={floating || !!cut}
                     style={{ left: (from + (floating ? moving.delta : 0)) * pixels, width: Math.max(2, widthPx - 2) }}>
                     <button type="button" className={styles.film} aria-pressed={selected}
                       aria-label={'Shot ' + (index + 1) + ', ' + label + ', ' + seconds(end - start)}
                       title={label + ' · Drag to reorder or use Option + arrow keys'}
-                      style={{ backgroundImage: 'url(' + JSON.stringify(posterUrl(clip.assetId)) + ')' }}
+                      style={{ backgroundImage: poster ? 'url(' + JSON.stringify(poster) + ')' : undefined }}
                       onPointerDown={e => begin(e, { kind: 'move', shot: s, target: index })}
                       onClick={e => { if (!e.detail) { onSeek(start); onSelect(clip.id); } }}
                       onKeyDown={e => keyboard(e, d => {

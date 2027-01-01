@@ -5,6 +5,8 @@ import {
   getCachedAssetPoster,
 } from '@/lib/asset-video-poster-cache';
 import { isVideoMime } from '@/lib/asset-media-urls';
+import { assetThumbnailBucketName } from '@/lib/asset-thumbnail-storage';
+import { redirectToSignedStorageObject } from '@/lib/storage-signed-url-redirect';
 import { getDriveClient } from '@/lib/google-drive-server';
 import { assertReviewAuthorized } from '@/lib/review-auth';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
@@ -12,7 +14,7 @@ import { getSupabaseServiceRole } from '@/lib/supabase-server';
 export const runtime = 'nodejs';
 
 const ASSET_POSTER_COLUMNS =
-  'id, drive_file_id, mime_type, media_type, final_filename, current_filename, original_filename';
+  'id, drive_file_id, mime_type, media_type, final_filename, current_filename, original_filename, thumbnail_path';
 
 export async function GET(
   req: NextRequest,
@@ -69,6 +71,14 @@ export async function GET(
           'Cache-Control': 'private, max-age=86400',
         },
       });
+    }
+
+    const objectPath = row.thumbnail_path?.trim();
+    if (objectPath) {
+      const redirect = await redirectToSignedStorageObject({
+        supabase, objectPath, bucket: assetThumbnailBucketName(), logPrefix: '[asset poster]',
+      }).catch(() => null);
+      if (redirect?.status === 307) return redirect;
     }
 
     const drive = await getDriveClient();

@@ -11,6 +11,7 @@ import {
   type ReelTimedOverlayCue,
 } from '@fr94/reel-text-style';
 
+import { ReviewVideo } from './ReviewVideo';
 import { MainMediaPreview } from './MainMediaPreview';
 import { CollapsibleColumnFrame, ColumnPanelToggle, columnGridWidth } from './CollapsibleColumnFrame';
 import { ReelRenderProgress } from './ReelRenderProgress';
@@ -573,6 +574,7 @@ function RenderedStage({
       if (el.paused) void el.play().catch(() => undefined);
       else el.pause();
     });
+    return () => onRegisterActivateStream(() => {});
   }, [onRegisterActivateStream, previewUrl, videoRef]);
 
   const shellClass = large
@@ -593,16 +595,14 @@ function RenderedStage({
       >
         {previewUrl ? (
           <>
-            <video
+            <ReviewVideo
               key={previewUrl}
-              ref={videoRef}
+              videoRef={videoRef}
               src={previewUrl}
               poster={posterUrl ?? undefined}
-              controls
-              playsInline
-              preload="metadata"
+              preload={large ? 'metadata' : 'none'}
               className={videoClass}
-              style={large ? { aspectRatio: '9 / 16' } : undefined}
+              style={{ aspectRatio: '9 / 16' }}
               onTimeUpdate={(e) => {
                 const t = e.currentTarget.currentTime;
                 setCurrentTime(t);
@@ -712,6 +712,7 @@ function SourceAssetsGrid({
           <MainMediaPreview
             file={f}
             candidateId={candidate.id}
+            fromReviewFolder={Boolean(candidate.review_drive_folder_id)}
             videoRef={i === firstVideoIdx ? videoRef : undefined}
             onRegisterActivateStream={
               i === firstVideoIdx ? onRegisterActivateStream : undefined

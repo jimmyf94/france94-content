@@ -2,9 +2,8 @@ import type { drive_v3 } from 'googleapis';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type { ReviewDriveFile } from '@/app/content/review/types';
-import { assetStoredThumbnailUrl, assetVideoPosterUrl } from '@/lib/asset-media-urls';
+import { assetImageStillUrl, assetStoredThumbnailUrl, assetVideoPosterUrl, isImageMime } from '@/lib/asset-media-urls';
 import { extractCandidateSourceRefs } from '@/lib/candidate-drive-file-access';
-import { getDriveFileThumbnailLink } from '@fr94/review-folder-thumbnail';
 import { isVideoMime } from '@/lib/review-drive-poster-url';
 
 type AssetRow = {
@@ -17,7 +16,13 @@ type AssetRow = {
   mime_type: string | null;
   media_type: string | null;
   thumbnail_path: string | null;
+  file_size: string | number | null;
+  drive_created_time: string | null;
+  drive_modified_time: string | null;
 };
+
+const ASSET_FIELDS =
+  'id, drive_file_id, drive_web_view_link, original_filename, current_filename, final_filename, mime_type, media_type, thumbnail_path, file_size, drive_created_time, drive_modified_time';
 
 const DRIVE_META_FIELDS =
   'id, name, mimeType, size, createdTime, modifiedTime, webViewLink, webContentLink, thumbnailLink';
@@ -58,7 +63,7 @@ async function mapWithConcurrency<T, R>(
  */
 export async function listCandidateSourceReviewFiles(
   supabase: SupabaseClient,
-  drive: drive_v3.Drive,
+  loadDrive: () => Promise<drive_v3.Drive>,
   row: {
     source_asset_ids?: unknown;
     source_drive_file_ids?: unknown;
@@ -72,9 +77,7 @@ export async function listCandidateSourceReviewFiles(
   if (sourceAssetIds.length > 0) {
     const { data, error } = await supabase
       .from('content_assets')
-      .select(
-        'id, drive_file_id, drive_web_view_link, original_filename, current_filename, final_filename, mime_type, media_type, thumbnail_path',
-      )
+      .select(ASSET_FIELDS)
       .in('id', sourceAssetIds);
 
     if (error) {
@@ -92,9 +95,7 @@ export async function listCandidateSourceReviewFiles(
   if (missingDriveIds.length > 0) {
     const { data, error } = await supabase
       .from('content_assets')
-      .select(
-        'id, drive_file_id, drive_web_view_link, original_filename, current_filename, final_filename, mime_type, media_type, thumbnail_path',
-      )
+      .select(ASSET_FIELDS)
       .in('drive_file_id', missingDriveIds);
 
     if (error) {
@@ -126,56 +127,46 @@ export async function listCandidateSourceReviewFiles(
   const withDrive = orderedAssets.filter((a) => a.drive_file_id?.trim());
   if (withDrive.length === 0) return [];
 
-  const driveMeta = await mapWithConcurrency(withDrive, 4, async (asset) => {
+  // Normal ingested assets and manual Reel imports already have metadata.
+  // Never block the file list on Drive thumbnails. Each visible image loads
+  // its own authenticated thumbnail URL when the client actually needs it.
+  let client: Promise<drive_v3.Drive> | undefined;
+  return mapWithConcurrency(withDrive, 4, async asset => {
     const fileId = asset.drive_file_id!.trim();
-    try {
-      const res = await drive.files.get({
-        fileId,
-        fields: DRIVE_META_FIELDS,
-        supportsAllDrives: true,
-      });
-      return { asset, meta: res.data };
-    } catch (e) {
-      console.warn('[candidate-source-files] drive get', fileId, e);
-      return { asset, meta: null };
+    let meta: drive_v3.Schema$File | undefined;
+    if (!asset.mime_type?.trim() || asset.mime_type === 'application/octet-stream') {
+      try {
+        const drive = await (client ??= loadDrive());
+        const res = await drive.files.get({
+          fileId,
+          fields: DRIVE_META_FIELDS,
+          supportsAllDrives: true,
+        });
+        meta = res.data;
+      } catch {
+        // Old imports may be missing MIME data. Still list the asset.
+      }
     }
-  });
-
-  const out: ReviewDriveFile[] = [];
-
-  for (const { asset, meta } of driveMeta) {
-    const fileId = asset.drive_file_id!.trim();
-    const mimeType =
-      meta?.mimeType?.trim() ||
-      asset.mime_type?.trim() ||
+    const mimeType = meta?.mimeType?.trim() || asset.mime_type?.trim() ||
       (asset.media_type?.trim() === 'video' ? 'video/mp4' : 'application/octet-stream');
+    const posterUrl = isVideoMime(mimeType) ? assetVideoPosterUrl(asset.id) : null;
+    const thumbnailLink = asset.thumbnail_path?.trim()
+      ? assetStoredThumbnailUrl(asset.id)
+      : meta?.thumbnailLink?.trim() || posterUrl || (isImageMime(mimeType) ? assetImageStillUrl(asset.id) : null);
 
-    let thumbnailLink: string | null = meta?.thumbnailLink ?? null;
-    if (!thumbnailLink?.trim()) {
-      thumbnailLink = await getDriveFileThumbnailLink(drive, fileId);
-    }
-    if (asset.thumbnail_path?.trim()) {
-      thumbnailLink = assetStoredThumbnailUrl(asset.id);
-    }
-
-    let posterUrl: string | null = null;
-    if (isVideoMime(mimeType)) {
-      posterUrl = assetVideoPosterUrl(asset.id);
-    }
-
-    out.push({
+    return {
       id: fileId,
+      sourceAssetId: asset.id,
       name: meta?.name?.trim() || assetDisplayName(asset),
       mimeType,
       thumbnailLink,
       posterUrl,
-      webViewLink: asset.drive_web_view_link?.trim() || (meta?.webViewLink ?? null),
+      webViewLink: asset.drive_web_view_link?.trim() || meta?.webViewLink ||
+        'https://drive.google.com/file/d/' + encodeURIComponent(fileId) + '/view',
       webContentLink: meta?.webContentLink ?? null,
-      size: meta?.size ?? null,
-      createdTime: meta?.createdTime ?? null,
-      modifiedTime: meta?.modifiedTime ?? null,
-    });
-  }
-
-  return out;
+      size: meta?.size ?? (asset.file_size == null ? null : String(asset.file_size)),
+      createdTime: meta?.createdTime ?? asset.drive_created_time ?? null,
+      modifiedTime: meta?.modifiedTime ?? asset.drive_modified_time ?? null,
+    };
+  });
 }

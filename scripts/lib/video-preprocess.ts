@@ -315,12 +315,11 @@ export async function extractPosterFrame(
   const scaleFilter = `scale='min(${maxWidth},iw)':-2`;
   const tail = ['-frames:v', '1', '-vf', scaleFilter, '-q:v', '3', framePath];
 
+  const local = ['-y', '-loglevel', 'error', '-threads', '2', '-protocol_whitelist', 'file'];
   const attempts: string[][] = [
-    ['-y', '-loglevel', 'error', '-ss', String(timestampSec), '-i', filePath, ...tail],
+    [...local, '-ss', String(timestampSec), '-i', filePath, ...tail],
     [
-      '-y',
-      '-loglevel',
-      'error',
+      ...local,
       '-probesize',
       '32M',
       '-analyzeduration',

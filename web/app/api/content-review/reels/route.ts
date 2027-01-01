@@ -8,6 +8,7 @@ import { newReelTimeline } from '@/lib/new-reel';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
 import { timelineAssets, TimelineError } from '@/lib/timeline-assets';
 import { timelineFailure } from '@/lib/timeline-server';
+import { queuePreviewBuild } from '@/lib/timeline-playback';
 import { reelResponse, reviewAccess } from '@/lib/weekly-reels-server';
 
 export const runtime = 'nodejs';
@@ -57,6 +58,7 @@ export async function POST(req: NextRequest) {
       llm_model: origin, llm_raw: { origin },
     });
     if (error) throw error;
+    queuePreviewBuild(timeline);
     return reelResponse({ id }, 201);
   } catch (e) { return timelineFailure(e); }
 }

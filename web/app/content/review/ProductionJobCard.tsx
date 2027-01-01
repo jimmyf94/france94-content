@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 
 import {
   DEFAULT_REEL_RENDER_TEXT_STYLE,
@@ -22,6 +23,7 @@ import { timelineFrames, type ReelTimeline } from '@fr94/reel-timeline';
 import { collectAttachedClipIds } from '@/lib/append-candidate-reel-clips';
 import { readJsonResponse } from '@/lib/read-json-response';
 
+import { ReviewVideo } from './ReviewVideo';
 import { ReelClipPickerModal } from './ReelClipPickerModal';
 import { ReelProductionWorkspace } from './ReelProductionWorkspace';
 import { ReelRenderProgress } from './ReelRenderProgress';
@@ -62,7 +64,6 @@ type ReelSpecDto = {
 };
 
 const POLL_ACTIVE_MS = 3000;
-const POLL_AFTER_RENDER_MAX = 60;
 
 function withCacheBust(url: string, version?: string | null): string {
   if (!version?.trim()) return url;
@@ -191,29 +192,37 @@ export function ProductionJobCard({
     return null;
   }, [reelSpec, job?.render_log]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const pendingJobRead = useRef<AbortController | null>(null);
+  const load = useCallback(async (background = false) => {
+    if (background && pendingJobRead.current) return;
+    pendingJobRead.current?.abort();
+    const request = new AbortController();
+    pendingJobRead.current = request;
+    if (!background) setLoading(true);
     setError(null);
     try {
       const res = await fetch(
         `/api/content-review/production-jobs/by-candidate/${encodeURIComponent(candidate.id)}`,
-        { credentials: 'include', cache: 'no-store' },
+        { credentials: 'include', cache: 'no-store', signal: request.signal },
       );
+      if (request.signal.aborted) return;
       if (res.status === 404) {
-        setJob(null);
-        return null;
+        if (!background) setJob(null);
+        return;
       }
       const json = await readJsonResponse<{ job?: ProductionJobDto; error?: string }>(res);
       if (!res.ok) throw new Error(json.error || res.statusText);
-      const next = json.job ?? null;
-      setJob(next);
-      return next;
+      if (!request.signal.aborted) {
+        setJob(json.job ?? null);
+        return json.job;
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setJob(null);
-      return null;
+      if (!request.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (pendingJobRead.current === request) {
+        pendingJobRead.current = null;
+        setLoading(false);
+      }
     }
   }, [candidate.id]);
 
@@ -230,26 +239,6 @@ export function ProductionJobCard({
       /* best-effort */
     }
   }, [candidate.id, onCandidateUpdated]);
-
-  const pollUntilRenderSettled = useCallback(async () => {
-    for (let i = 0; i < POLL_AFTER_RENDER_MAX; i += 1) {
-      await new Promise((r) => setTimeout(r, POLL_ACTIVE_MS));
-      if (document.hidden) continue;
-      const res = await fetch(
-        `/api/content-review/production-jobs/by-candidate/${encodeURIComponent(candidate.id)}`,
-        { credentials: 'include', cache: 'no-store' },
-      );
-      if (res.status === 404) continue;
-      const json = await readJsonResponse<{ job?: ProductionJobDto; error?: string }>(res);
-      if (!res.ok || !json.job) continue;
-      setJob(json.job);
-      const st = json.job.status;
-      if (st === 'produced' || st === 'failed' || st === 'needs_manual_production') {
-        if (st === 'produced') void refreshCandidate();
-        return;
-      }
-    }
-  }, [candidate.id, refreshCandidate]);
 
   const triggerRender = useCallback(async () => {
     const res = await fetch(
@@ -273,23 +262,13 @@ export function ProductionJobCard({
       setRenderMessage(null);
     }
     if (json.job) {
+      pendingJobRead.current?.abort();
       setJob(json.job);
     } else {
-      setJob((prev) =>
-        prev
-          ? {
-              ...prev,
-              status: 'queued',
-              output_video_url: null,
-              thumbnail_url: null,
-              error_message: null,
-            }
-          : prev,
-      );
+      void load();
     }
     void refreshCandidate();
-    void pollUntilRenderSettled();
-  }, [candidate.id, pollUntilRenderSettled, refreshCandidate, reelSpec?.timelineRevision]);
+  }, [candidate.id, load, refreshCandidate, reelSpec?.timelineRevision]);
 
   const loadHookLab = useCallback(async () => {
     if (!isClipReel) {
@@ -329,13 +308,16 @@ export function ProductionJobCard({
 
   useEffect(() => {
     void load();
+    return () => pendingJobRead.current?.abort();
   }, [load]);
 
   useEffect(() => {
+    if (!isClipReel) return;
+    const controller = new AbortController();
     void (async () => {
       try {
         const res = await fetch('/api/content-review/reel-render-defaults', {
-          credentials: 'include',
+          signal: controller.signal, credentials: 'include',
           cache: 'no-store',
         });
         const json = await readJsonResponse<{ defaults?: ReelRenderTextStyle }>(res);
@@ -344,7 +326,8 @@ export function ProductionJobCard({
         /* use code defaults */
       }
     })();
-  }, []);
+    return () => controller.abort();
+  }, [isClipReel]);
 
   useEffect(() => {
     if (!isClipReel) return;
@@ -367,19 +350,20 @@ export function ProductionJobCard({
   useEffect(() => {
     const status = job?.status ?? '';
     if (status !== 'queued' && status !== 'rendering') return;
-    const tick = () => {
-      if (!document.hidden) void load();
+    // Keep a single poller for new and existing jobs. Fast swipes must not
+    // leave a second three-minute polling loop behind for each render.
+    const tick = async () => {
+      if (document.hidden) return;
+      const next = await load(true);
+      if (next?.status === 'produced') void refreshCandidate();
     };
     const t = window.setInterval(tick, POLL_ACTIVE_MS);
-    const onVisible = () => {
-      if (!document.hidden) void load();
-    };
-    document.addEventListener('visibilitychange', onVisible);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearInterval(t);
-      document.removeEventListener('visibilitychange', onVisible);
+      document.removeEventListener('visibilitychange', tick);
     };
-  }, [job?.status, load]);
+  }, [job?.status, load, refreshCandidate]);
 
   const createVariant = useCallback(
     async (kind: ReelVariantKind) => {
@@ -787,8 +771,8 @@ export function ProductionJobCard({
   const editable = !candidate.publishing_job_id && !candidate.ready_to_publish_at &&
     ['needs_review', 'needs_rewrite'].includes(candidate.status);
   const editLink = editable && (reelSpec?.timeline || isClipReel || !!candidate.source_asset_ids?.length) ? (
-    <a className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-black hover:brightness-110"
-      href={'/content/review/' + encodeURIComponent(candidate.id) + '/edit'}>Edit timeline</a>
+    <Link prefetch={false} className="shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-black hover:brightness-110"
+      href={'/content/review/' + encodeURIComponent(candidate.id) + '/edit'}>Edit timeline</Link>
   ) : null;
 
   if (reelSpec?.timeline) {
@@ -809,9 +793,9 @@ export function ProductionJobCard({
         {isRenderActive && job && <ReelRenderProgress jobStatus={job.status} renderLog={job.render_log} jobUpdatedAt={job.updated_at} />}
         {(error || job?.error_message || renderMessage) && <p className="text-sm" role="status">{error || job?.error_message || renderMessage}</p>}
         {video ? (
-          <video ref={videoRef} className="mx-auto min-h-0 w-full max-w-full flex-1 rounded-lg bg-black object-contain"
-            style={layout === 'compact' ? { maxHeight: '55dvh', flex: 'none' } : undefined}
-            controls playsInline preload="metadata" key={video} src={video} poster={current ? posterUrl ?? undefined : undefined} />
+          <ReviewVideo videoRef={videoRef} className="mx-auto min-h-0 w-full max-w-full flex-1 rounded-lg bg-black object-contain"
+            style={layout === 'compact' ? { maxHeight: '55dvh', flex: 'none', aspectRatio: '9 / 16' } : undefined}
+            preload={layout === 'compact' ? 'none' : 'metadata'} key={video} src={video} poster={current ? posterUrl ?? undefined : undefined} />
         ) : !isRenderActive && <p className="m-auto text-center text-sm text-[var(--muted)]">
           {loading ? 'Checking latest export…' : 'Preview the cuts in Edit timeline. Render to review the finished MP4.'}
         </p>}

@@ -1,0 +1,125 @@
+import 'dotenv/config';
+import { createHash } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { pathToFileURL } from 'node:url';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { drive_v3 } from 'googleapis';
+import { getDriveClient } from './lib/google-drive-auth.js';
+import { PREVIEW_BUCKET, PREVIEW_PREFIX } from './lib/reel-preview-path.js';
+import { MAX_SOURCE_BYTES, encodePoster, encodePreview, missingPreviews, sourceIds, type Source } from './lib/reel-preview.js';
+
+export async function planPreviews(db: SupabaseClient) {
+  const bucket = await db.storage.getBucket(PREVIEW_BUCKET);
+  if (bucket.error || bucket.data?.public !== false) throw new Error('A private bucket is required');
+  const drafts = await db.from('post_candidates').select('reel_instructions')
+    .eq('post_type', 'reel').in('status', ['needs_review','needs_rewrite'])
+    .not('reel_instructions->timeline', 'is', null)
+    .order('updated_at', { ascending: false }).limit(32);
+  if (drafts.error) throw drafts.error;
+  const ids = sourceIds(drafts.data ?? []);
+  if (!ids.length) return [];
+  const assets: Source[] = [];
+  for (let i = 0; i < ids.length; i += 60) {
+    const result = await db.from('content_assets')
+      .select('id,mime_type,checksum,drive_file_id,file_size,duration_seconds,thumbnail_path')
+      .in('id', ids.slice(i, i + 60)).eq('status', 'processed')
+      .or('hard_locked.is.null,hard_locked.eq.false')
+      .or('candidate_eligibility.is.null,candidate_eligibility.in.(eligible,manual_only)')
+      .or('usage_status.is.null,usage_status.not.in.(archived,hard_locked)');
+    if (result.error) throw result.error;
+    assets.push(...result.data);
+  }
+  const existing = new Set<string>();
+  const store = db.storage.from(PREVIEW_BUCKET);
+  for (let offset = 0; ; offset += 100) {
+    const { data, error } = await store.list(PREVIEW_PREFIX,
+      { offset, limit: 100, sortBy: { column: 'name', order: 'asc' } });
+    if (error || !data) throw new Error('Could not check existing previews');
+    for (const item of data) existing.add(item.name);
+    if (data.length < 100) break;
+  }
+  return missingPreviews(ids, assets, existing);
+}
+
+// Keep only one file in progress and enforce the cap even if the Drive row
+// has no size, or the backing object has changed since ingestion.
+async function download(drive: drive_v3.Drive, source: Source, input: string) {
+  const signal = AbortSignal.timeout(90_000);
+  const response = await drive.files.get(
+    { fileId: source.drive_file_id, alt: 'media', supportsAllDrives: true },
+    { responseType: 'stream', signal },
+  );
+  const md5 = createHash('md5');
+  let size = 0;
+  await pipeline(response.data, async function* (stream) {
+    for await (const chunk of stream) {
+      size += chunk.length;
+      if (size > MAX_SOURCE_BYTES) throw new Error('Oversize source');
+      md5.update(chunk);
+      yield chunk;
+    }
+  }, createWriteStream(input, { flags: 'wx' }), { signal });
+  if (!size || (source.checksum && /^[0-9a-f]{32}$/i.test(source.checksum) &&
+      source.checksum.toLowerCase() !== md5.digest('hex'))) throw new Error('Source changed');
+}
+
+async function main() {
+  const db = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!,
+    { auth: { autoRefreshToken: false, persistSession: false } });
+  const todo = await planPreviews(db);
+  if (!todo.length) return console.log('No new preview files needed.');
+  const drive = todo.some(t => !t.posterOnly) ? await getDriveClient() : null;
+  const store = db.storage.from(PREVIEW_BUCKET);
+  const deadline = Date.now() + 22 * 60_000;
+  let uploaded = 0, posters = 0, posterFailures = 0, skipped = 0, failed = 0, attempted = 0;
+  for (const { source, path, mime, poster, posterOnly } of todo) {
+    if (Date.now() > deadline) break;
+    attempted++;
+    const dir = await mkdtemp(join(tmpdir(), 'reel-preview-'));
+    try {
+      let output = join(dir, 'preview');
+      if (!posterOnly) {
+        const input = join(dir, 'source');
+        await download(drive!, source, input);
+        const preview = await encodePreview(input, dir, mime);
+        if (!preview) { skipped++; continue; }
+        output = preview;
+        const { error } = await store.upload(path, await readFile(output),
+          { contentType: mime, cacheControl: '86400', upsert: false });
+        if (error) throw error;
+        uploaded++;
+      }
+      if (poster) {
+        try {
+          if (posterOnly) {
+            const { data, error } = await store.download(path);
+            if (error || !data) throw new Error('Missing preview');
+            await writeFile(output, new Uint8Array(await data.arrayBuffer()));
+          }
+          const { error } = await store.upload(path + '.jpg', await encodePoster(output),
+            { contentType: 'image/jpeg', cacheControl: '86400', upsert: false });
+          if (error) throw error;
+          posters++;
+        } catch { posterFailures++; } // A missing poster must not block a playable preview.
+      }
+    } catch {
+      // Drive and Storage error payloads may include private URLs and IDs.
+      failed++;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  console.log('Private previews completed.', { uploaded, posters, posterFailures, skipped, failed, remaining: todo.length - attempted });
+  if (failed) process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error('Preview preparation unavailable. Check the private bucket and service configuration.');
+    process.exitCode = 1;
+  });
+}

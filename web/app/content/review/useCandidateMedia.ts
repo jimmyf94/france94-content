@@ -1,90 +1,67 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { readJsonResponse } from '@/lib/read-json-response';
 
 import type { ReviewDriveFile } from './types';
 
-function prefetchVideoPosters(files: ReviewDriveFile[]) {
-  if (typeof Image === 'undefined') return;
-  let prefetched = 0;
-  for (const f of files) {
-    if (!f.posterUrl || !f.mimeType.startsWith('video/')) continue;
-    const img = new Image();
-    img.src = f.posterUrl;
-    prefetched += 1;
-    if (prefetched >= 1) return;
-  }
-}
-
-/** Bump when ReviewDriveFile shape or enrichment changes (e.g. posterUrl on all videos). */
-const MEDIA_CACHE_VERSION = 3;
+// Metadata only. Browsing a long queue should not retain every folder or
+// start video poster requests for files that are no longer visible.
 const cache = new Map<string, ReviewDriveFile[]>();
+const MAX_FOLDERS = 16;
 
-function cacheKey(candidateId: string) {
-  return `${MEDIA_CACHE_VERSION}:${candidateId}`;
-}
-
-/** Drop cached folder listing so the next fetch picks up Drive changes. */
 export function invalidateCandidateMediaCache(candidateId: string) {
-  cache.delete(cacheKey(candidateId));
+  cache.delete(candidateId);
 }
 
-/**
- * Lists files in the candidate review Drive folder.
- * Uses `fetchGen` so a slow in-flight fetch cannot overwrite results after `invalidateCandidateMediaCache` + reload.
- */
-export function useCandidateMedia(candidateId: string | null, reloadNonce = 0) {
-  const [files, setFiles] = useState<ReviewDriveFile[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const fetchGen = useRef(0);
+export function useCandidateMedia(candidateId: string | null, reloadNonce = 0): CandidateMediaState {
+  const [state, setState] = useState<{
+    candidateId: string;
+    nonce: number;
+    media: CandidateMediaState;
+  } | null>(null);
 
   useEffect(() => {
     if (!candidateId) {
-      fetchGen.current += 1;
-      setFiles([]);
-      setLoading(false);
-      setError(null);
+      setState(null);
       return;
     }
 
-    const key = cacheKey(candidateId);
-    const cached = cache.get(key);
-    if (reloadNonce === 0 && cached) {
-      setFiles(cached);
-      setLoading(false);
-      setError(null);
+    const cached = cache.get(candidateId);
+    if (cached) {
+      cache.delete(candidateId);
+      cache.set(candidateId, cached);
+      setState({ candidateId, nonce: reloadNonce, media: { files: cached, loading: false, error: null } });
       return;
     }
 
-    const gen = ++fetchGen.current;
-    setLoading(true);
-    setError(null);
-
+    const controller = new AbortController();
+    const { signal } = controller;
     void (async () => {
       try {
         const res = await fetch(`/api/content-review/candidates/${candidateId}/files`, {
-          credentials: 'include',
+          credentials: 'include', signal,
         });
         const json = await readJsonResponse<{ files?: ReviewDriveFile[]; error?: string }>(res);
         if (!res.ok) throw new Error(json.error || res.statusText);
-        const list = json.files ?? [];
-        if (gen !== fetchGen.current) return;
-        cache.set(key, list);
-        prefetchVideoPosters(list);
-        setFiles(list);
-        setLoading(false);
+        if (signal.aborted) return;
+        const files = json.files ?? [];
+        cache.set(candidateId, files);
+        if (cache.size > MAX_FOLDERS) cache.delete(cache.keys().next().value!);
+        setState({ candidateId, nonce: reloadNonce, media: { files, loading: false, error: null } });
       } catch (e) {
-        if (gen !== fetchGen.current) return;
-        setError(e instanceof Error ? e.message : String(e));
-        setLoading(false);
+        if (signal.aborted) return;
+        const error = e instanceof Error ? e.message : String(e);
+        setState({ candidateId, nonce: reloadNonce, media: { files: [], loading: false, error } });
       }
     })();
+    return () => controller.abort();
   }, [candidateId, reloadNonce]);
 
-  return { files, loading, error };
+  if (!candidateId) return EMPTY_CANDIDATE_MEDIA;
+  // Never mount the last candidate's players under the next one's access URL.
+  return state?.candidateId === candidateId && state.nonce === reloadNonce ? state.media : LOADING_MEDIA;
 }
 
 export type CandidateMediaState = {
@@ -98,3 +75,5 @@ export const EMPTY_CANDIDATE_MEDIA: CandidateMediaState = {
   loading: false,
   error: null,
 };
+
+const LOADING_MEDIA: CandidateMediaState = { ...EMPTY_CANDIDATE_MEDIA, loading: true };

@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import Link from 'next/link';
+import { useTimelinePosters } from './useTimelinePosters';
 import { clipAt, clipFrames, MAX_TIMELINE_FRAMES, parseTimeline, replaceShot, setClips,
   canSplitSelection, editTimelineLayer, getTimelineLayers, projectTimelineLayers,
   removeTimelineLayer, splitSelection, timelineFrames, trimTimeline, updateTimelineLayer, type LayerAction,
@@ -17,14 +19,19 @@ import { TimelineImport } from './TimelineImport';
 import { centered, changeVideoOrder, insertMedia, type Insertion } from '@/lib/reel-insert';
 import type { TransformChange } from './TimelineTransform';
 import { TimelinePreview } from './TimelinePreview';
+import { readRecovery, recoveryData } from './timelineRecovery';
+import { parseRenderProgressLog } from '@fr94/reel-render-progress';
+import type { PlaybackAssets } from '@/lib/timeline-playback';
 import { TextStyleFields } from './TimelineText';
 import css from './TimelineEditor.module.css';
 
 type Snapshot = {
+  title?:string|null; viewer?:string; job?:RenderJob|null; assets?:PlaybackAssets;
   timeline: ReelTimeline; timelineOriginal: ReelTimeline; timelineRevision: string | null;
   locked: boolean; lockReason: string | null; timelineEdited: boolean;
 };
 type RenderJob = {
+  updated_at?:string; render_log?:unknown;
   status:string; error_message?:string; output_video_url?:string;
   reel_specification?: {timelineRevision?:string};
 };
@@ -40,10 +47,9 @@ const api = (id:string) => '/api/content-review/candidates/'+encodeURIComponent(
 const jobs = (id:string) => '/api/content-review/production-jobs/by-candidate/'+encodeURIComponent(id);
 const bound = (x:number,max:number) => Math.min(Math.max(0,x),max);
 const startOf = (t: ReelTimeline,i:number) => t.clips.slice(0,i).reduce((n,c)=>n+clipFrames(c),0);
-const src = (clip:TimelineClip) => '/api/content-assets/'+clip.assetId+(clip.kind==='video'?'/poster':'/thumb');
 
-async function request<T>(path:string,method='GET',body?:unknown):Promise<T> {
-  const res = await fetch(path,{method,cache:'no-store',credentials:'same-origin',
+async function request<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T> {
+  const res = await fetch(path,{method,signal,cache:'no-store',credentials:'same-origin',
     ...(body ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {})});
   const data = await res.json().catch(()=>null);
   if (!res.ok || !data) throw new Error(data?.error || 'Request failed ('+res.status+').');
@@ -55,13 +61,12 @@ export function TimelineEditor(props:Props) {
   const [loaded,setLoaded]=useState<{id:string;snapshot: Snapshot;title:string}|null>(null);
   const [error,setError]=useState('');
   useEffect(()=>{
-    let cancelled=false;
-    const title = offline ? Promise.resolve(reels?.find(r=>r.id===id)?.title) :
-      request<{candidate:Reel}>(api(id)).then(d=>d.candidate.title);
-    Promise.all([request<Snapshot>(api(id)+'/timeline'),title]).then(([snapshot,name])=>{
-      if(!cancelled) setLoaded({id,snapshot,title:name||'Untitled Reel'});
-    }).catch(e=>{if(!cancelled) setError(describe(e));});
-    return ()=>{cancelled=true;};
+    const abort=new AbortController();
+    request<Snapshot>(api(id)+'/timeline','GET',undefined,abort.signal).then(snapshot=>{
+      const name=offline?reels?.find(r=>r.id===id)?.title:snapshot.title;
+      if(!abort.signal.aborted)setLoaded({id,snapshot,title:name||'Untitled Reel'});
+    }).catch(e=>{if(!abort.signal.aborted)setError(describe(e));});
+    return ()=>abort.abort();
   },[id,offline,reels]);
   if(loaded?.id!==id||loaded.snapshot.locked) return <div className={css.empty}>
     <p>{error||loaded?.snapshot.lockReason||'Opening timeline…'}</p>
@@ -94,6 +99,14 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const [saved,setSaved]=useState(snapshot);
   const [selected,setSelected]=useState(t.clips[0].id);
   const [frame,setFrame]=useState(0);
+  const recoveryKey=!offline&&snapshot.viewer?'studio-cut:'+snapshot.viewer+':'+id:'';
+  const [recovery,setRecovery]=useState(()=>{
+    if(!recoveryKey)return null;
+    try {return readRecovery(sessionStorage.getItem(recoveryKey),{revision:snapshot.timelineRevision,timeline:snapshot.timeline});}
+    catch{return null;}
+  });
+  const latestFrame=useRef(frame);
+  latestFrame.current=frame;
   const [playing,setPlaying]=useState(false);
   const [muted,setMuted]=useState(false);
   const [picker,setPicker]=useState<Picker|PresetView|null>(null);
@@ -109,7 +122,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const [busy,setBusy]=useState('');
   const [error,setError]=useState('');
   const [notice,setNotice]=useState('');
-  const [job,setJob]=useState<RenderJob|null>(null);
+  const [job,setJob]=useState<RenderJob|null>(snapshot.job??null);
   const [mobilePanel,setMobilePanel]=useState(false);
   const [history,setHistory]=useState<{past:Edit[];future:Edit[]}>({past:[],future:[]});
   const [drag,setDrag]=useState<{timeline:ReelTimeline;frame:number}|null>(null);
@@ -127,7 +140,35 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const videos=t.layers?.filter(o=>o.kind==='video')??[];
   const videoIndex=videos.findIndex(o=>o.id===selected);
   const track=current.audio.find(a=>a.id===selected);
-  const dirty=useMemo(()=>JSON.stringify(t)!==JSON.stringify(saved.timeline),[t,saved.timeline]);
+  const dirty=useMemo(()=>t!==saved.timeline&&JSON.stringify(t)!==JSON.stringify(saved.timeline),[t,saved.timeline]);
+  const original=useMemo(()=>JSON.stringify(t)===JSON.stringify(saved.timelineOriginal),[t,saved.timelineOriginal]);
+  const [assets,setAssets]=useState(snapshot.assets);
+  const posters=useTimelinePosters(t.clips,assets?.posters);
+  // A new import can open before its private proxy exists. Pick up completed
+  // files without reloading the document or overwriting local edits.
+  useEffect(()=>{
+    if(offline||!saved.timelineRevision)return;
+    const ids=new Set(saved.timeline.clips.filter(c=>c.kind==='video').map(c=>c.assetId));
+    for(const o of getTimelineLayers(saved.timeline))if(o.video&&o.assetId)ids.add(o.assetId);
+    if([...ids].every(key=>assets?.media[key]))return;
+    const abort=new AbortController();
+    let timer:number, attempts=0;
+    const refresh=async()=>{
+      if(!document.hidden){
+        try {
+          const next=await request<PlaybackAssets>(api(id)+'/timeline?previews=1','GET',undefined,abort.signal);
+          if(abort.signal.aborted)return;
+          if([...ids].some(key=>next.media[key]&&!assets?.media[key])){
+            setAssets(old=>({media:{...next.media,...old?.media},posters:{...next.posters,...old?.posters}}));
+            return;
+          }
+        }catch{/* Original sources are still available. */}
+      }
+      if(!abort.signal.aborted&&++attempts<3)timer=window.setTimeout(refresh,attempts*75000);
+    };
+    timer=window.setTimeout(refresh,45000);
+    return ()=>{window.clearTimeout(timer);abort.abort();};
+  },[id,saved,offline,assets]);
   const canSplit=!drag&&!busy&&canSplitSelection(t,selected,frame);
   const splitTarget=track?'audio':cue?.kind??'shot';
   const copiedKind=clipboard?.kind==='layer'?clipboard.item.kind:clipboard?.kind;
@@ -135,7 +176,22 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   const playable=job?.status==='produced' && !dirty && !!saved.timelineRevision
     && job.reel_specification?.timelineRevision===saved.timelineRevision;
   const rendering=job?.status==='rendering'||job?.status==='queued';
+  const renderedUrl=useMemo(()=>{
+    if(!playable||!job?.output_video_url||offline)return;
+    const progress=parseRenderProgressLog(job.render_log);
+    const version=progress?.stage==='done'?progress.updated_at:job.updated_at;
+    try {
+      const url=new URL(job.output_video_url,window.location.origin);
+      if(version)url.searchParams.set('v',version);
+      if(url.protocol==='https:'||url.origin===window.location.origin)return url.href;
+    }catch{ /* fall back to the timeline */ }
+  },[playable,job,offline]);
   const pause=useCallback(()=>setPlaying(false),[]);
+  useEffect(()=>{
+    const hide=()=>{if(document.hidden)pause();};
+    document.addEventListener('visibilitychange',hide);
+    return ()=>document.removeEventListener('visibilitychange',hide);
+  },[pause]);
   const failed=useCallback((msg:string)=>{setPlaying(false);setError(msg);},[]);
   const seek=(at:number)=>{
     pause();
@@ -182,16 +238,40 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         if(j?.status==='failed') setError(j.error_message||'Render failed. Try again.');
       }
     }).catch(e=>{if(live&&rendering)setError(describe(e));});
-    if(!rendering) read();
+    if(!rendering && snapshot.job===undefined && saved.timelineRevision===snapshot.timelineRevision)read();
     const timer=rendering?window.setInterval(read,3000):null;
     return ()=>{live=false;if(timer)window.clearInterval(timer);};
-  },[currentJob,rendering,saved.timelineRevision]);
+  },[currentJob,rendering,saved.timelineRevision,snapshot]);
   useEffect(()=>{
     if(!dirty) return;
     const protect=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue='';};
     window.addEventListener('beforeunload',protect);
     return ()=>window.removeEventListener('beforeunload',protect);
   },[dirty]);
+
+  useEffect(()=>{
+    if(!recoveryKey||recovery)return;
+    if(!dirty){
+      try{sessionStorage.removeItem(recoveryKey);}catch{/* storage unavailable */}
+      return;
+    }
+    // Debounce gestures, flush immediately if the OS backgrounds this tab.
+    const backup=()=>{
+      try{
+        sessionStorage.setItem(recoveryKey,recoveryData({revision:saved.timelineRevision,timeline:saved.timeline},
+          {timeline:t,frame:latestFrame.current}));
+      }catch{/* Storage may be disabled or full. Never block normal saving. */}
+    };
+    const hide=()=>{if(document.hidden)backup();};
+    const timer=window.setTimeout(backup,200);
+    window.addEventListener('pagehide',backup);
+    document.addEventListener('visibilitychange',hide);
+    return ()=>{
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide',backup);
+      document.removeEventListener('visibilitychange',hide);
+    };
+  },[recoveryKey,recovery,dirty,saved,t]);
 
   function apply(next:ReelTimeline,key=selected,at=frame,batch='') {
     if(busy||next===t)return;
@@ -331,7 +411,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
 
   useEffect(()=>{
     function key(e:KeyboardEvent) {
-      if(e.defaultPrevented||busy||e.isComposing||document.querySelector('dialog[open]')||e.target instanceof HTMLInputElement&&e.target.type!=='range'||e.target instanceof HTMLTextAreaElement||
+      if(recovery||e.defaultPrevented||busy||e.isComposing||document.querySelector('dialog[open]')||e.target instanceof HTMLInputElement&&e.target.type!=='range'||e.target instanceof HTMLTextAreaElement||
         e.target instanceof HTMLSelectElement||e.target instanceof HTMLElement&&e.target.isContentEditable)return;
       if(e.key==='Escape'){setPicker(null);setMobilePanel(false);return;}
       if(picker||drag)return;
@@ -356,9 +436,23 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
   });
   const volume=track?.volume??clip.volume;
   const back=offline?'/':'/content/review?post_type=reel&q='+encodeURIComponent(title.split(',')[0]);
+  if(recovery)return <div className={css.empty}>
+    <strong>{title}</strong>
+    <p>Restore unsaved edits from this tab?</p>
+    <div className={css.header}>
+      <button onClick={()=>setRecovery(null)}>Discard edits</button>
+      <button className={css.primary} onClick={()=>{
+        const next=recovery.timeline, at=bound(recovery.frame,timelineFrames(next)-1);
+        apply(next,clipAt(next,at).item.id,at);
+        setRecovery(null);
+      }}>Restore edits</button>
+    </div>
+    <a href={back}>Back to review</a>
+  </div>;
   return <div className={css.editor}>
     <header className={css.header}>
-      <a href={back} aria-label="Back to review" onClick={e=>{if(offline&&onExit){e.preventDefault();onExit();}}}>‹</a>
+      {offline||dirty?<a href={back} aria-label="Back to review" onClick={e=>{if(offline&&onExit){e.preventDefault();onExit();}}}>‹</a>
+        :<Link href={back} prefetch={false} aria-label="Back to review">‹</Link>}
       {offline&&reels?<select aria-label="Select Reel" value={id} onChange={e=>{location.search='?reel='+encodeURIComponent(e.target.value);}}>
         {reels.map(r=><option key={r.id} value={r.id}>{r.title}</option>)}</select>:<strong>{title}</strong>}
       <span className={css.status}>{dirty?'Unsaved changes':notice||'Saved'}</span>
@@ -372,7 +466,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       <aside className={css.shots}>
         <h3>Sequence <span>{t.clips.length}</span></h3>
         {projected.clips.map((s,i)=><button key={s.id} aria-current={i===index} onClick={()=>jump(i)}>
-          <img alt="" src={src(s)} loading="lazy" />
+          <img alt="" src={posters.get(s.assetId)} loading="lazy" decoding="async" fetchPriority="low" />
           <span><b>{s.name}</b><small>{seconds(clipFrames(s))}s · {s.overlays.length} {s.overlays.length===1?'layer':'layers'}</small></span>
         </button>)}
         <button className={css.add} onClick={()=>browse('insert')}>＋ Insert after shot {index+1}</button>
@@ -380,6 +474,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       <main className={css.stage}>
         <div className={css.picture}>
           <TimelinePreview timeline={projected} frame={playhead} playing={playing} onFrame={setFrame} onPause={pause} onError={failed} muted={muted}
+            renderedUrl={drag?undefined:renderedUrl} sources={assets?.media} poster={posters.get(cursor.item.assetId)}
             selectedId={picker||busy?'':selected} onBoxResize={resizeBox} onTransform={transform}/>
         </div>
         <div className={css.transport}>
@@ -464,7 +559,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
         onClick={()=>inPresets?setPicker(null):presets('presets')}>Presets</button>
       <button className={css.mobile} onClick={()=>{setMobilePanel(true);setPicker(null);}}>Inspect</button>
       <button className={css.reset} onClick={()=>{const initial=saved.timelineOriginal;apply(initial,initial.clips[0].id,0);setPicker(null);}}
-        disabled={JSON.stringify(t)===JSON.stringify(saved.timelineOriginal)}>Restore original</button>
+        disabled={original}>Restore original</button>
     </div>
     {feedback&&<div className={css.feedback} role="status">{feedback.message}</div>}
     <TimelineTracks timeline={t} frame={playhead} selectedId={selected}
@@ -472,7 +567,7 @@ function Editor({candidateId:id,snapshot,title,offline,onExit,reels}:Props & {sn
       onSeek={seek} onSelect={select} onTrim={trim} onMove={move}
       onLayerEdit={editLayer} onLayerPreview={(key,action,d)=>editLayer(key,action,d,true)}
       onLayerCancel={()=>setDrag(null)}
-      posterUrl={id=>src(t.clips.find(c=>c.assetId===id)!)}/>
+      posterUrl={id=>posters.get(id)}/>
   </div>;
 }
 

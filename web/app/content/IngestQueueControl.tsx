@@ -44,7 +44,7 @@ function buildInboxTitle(count: number, items: IngestInboxItem[], totalBytes: nu
   return `${count} file${count === 1 ? '' : 's'} waiting in Drive ingest:\n${names}${more}${sizeLine}`;
 }
 
-export function IngestQueueControl() {
+export function IngestQueueControl({onEnabled}:{onEnabled?:(enabled:boolean)=>void}) {
   const [count, setCount] = useState<number | null>(null);
   const [items, setItems] = useState<IngestInboxItem[]>([]);
   const [totalBytes, setTotalBytes] = useState(0);
@@ -78,16 +78,20 @@ export function IngestQueueControl() {
   const loadPipeline = useCallback(async () => {
     try {
       const json = await fetchPipelineStatus();
+      onEnabled?.(json.auto_ingest_enabled);
       setPipelineStatus(json.last_run_status);
       setOverdue(isIngestOverdue(json));
     } catch {
       // A transient status failure must not unlock an active job.
     }
-  }, []);
+  }, [onEnabled]);
 
   useEffect(() => {
-    void loadInbox();
-    void loadPipeline();
+    const timer=window.setTimeout(()=>{
+      void loadInbox();
+      void loadPipeline();
+    },1200);
+    return ()=>window.clearTimeout(timer);
   }, [loadInbox, loadPipeline]);
 
   const runBusy = isPipelineRunBusy(pipelineStatus) || dispatching;

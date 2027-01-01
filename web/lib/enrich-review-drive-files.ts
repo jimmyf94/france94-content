@@ -1,36 +1,17 @@
-import type { drive_v3 } from 'googleapis';
-
-import { getDriveFileThumbnailLink } from '@fr94/review-folder-thumbnail';
-
 import { isVideoMime, reviewDriveVideoPosterUrl } from '@/lib/review-drive-poster-url';
 
 import type { ReviewDriveFile } from '@/app/content/review/types';
 
-/** Backfill missing Drive thumbs (per-file get) and poster URLs for videos. */
-export async function enrichReviewDriveFiles(
-  drive: drive_v3.Drive,
+/** Folder listings already requested thumbnailLink. A missing thumbnail
+ * should only trigger additional Drive work if that poster is displayed. */
+export function enrichReviewDriveFiles(
   files: ReviewDriveFile[],
   candidateId: string,
-): Promise<ReviewDriveFile[]> {
-  const out: ReviewDriveFile[] = [];
-
-  for (const f of files) {
-    let thumbnailLink = f.thumbnailLink;
-    if (!thumbnailLink?.trim()) {
-      thumbnailLink = await getDriveFileThumbnailLink(drive, f.id);
-    }
-
-    let posterUrl: string | null = null;
-    if (isVideoMime(f.mimeType) && !thumbnailLink?.trim()) {
-      posterUrl = reviewDriveVideoPosterUrl(f.id, candidateId);
-    }
-
-    out.push({
-      ...f,
-      thumbnailLink: thumbnailLink ?? null,
-      posterUrl,
-    });
-  }
-
-  return out;
+): ReviewDriveFile[] {
+  return files.map(f => ({
+    ...f,
+    posterUrl: isVideoMime(f.mimeType) && !f.thumbnailLink?.trim()
+      ? reviewDriveVideoPosterUrl(f.id, candidateId)
+      : f.posterUrl ?? null,
+  }));
 }

@@ -46,7 +46,7 @@ class TitleCache {
     this.wanted = tasks;
     const active = new Set(tasks.map(x=>x.key));
     for (const [k,image] of this.images) {
-      if (this.images.size <= 32) break;
+      if (this.images.size <= 8) break;
       if (!active.has(k)) { URL.revokeObjectURL(image.url); this.images.delete(k); }
     }
     for (const k of this.errors.keys()) if (!active.has(k)) this.errors.delete(k);

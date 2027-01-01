@@ -7,7 +7,6 @@ import { listReviewFolderFiles, mapDriveFileToReviewDto } from '@/lib/list-revie
 import { orderCarouselReviewFiles } from '@/lib/order-carousel-review-files';
 import { assertReviewAuthorized } from '@/lib/review-auth';
 import type { AssetNameRow } from '@/lib/review-folder-asset-match';
-import { warmReviewVideoPosters } from '@/lib/review-video-poster-cache';
 import { getSupabaseServiceRole } from '@/lib/supabase-server';
 
 export const runtime = 'nodejs';
@@ -42,17 +41,12 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
   const folderId = row.review_drive_folder_id?.trim();
 
   try {
-    const drive = await getDriveClient();
-    let mapped: Awaited<ReturnType<typeof mapDriveFileToReviewDto>>[];
-
-    if (folderId) {
-      const files = await listReviewFolderFiles(drive, folderId);
-      mapped = files.map(mapDriveFileToReviewDto);
-    } else {
-      mapped = await listCandidateSourceReviewFiles(supabase, drive, row);
-    }
-
-    const enriched = await enrichReviewDriveFiles(drive, mapped, id);
+    const enriched = folderId
+      ? enrichReviewDriveFiles(
+          (await listReviewFolderFiles(await getDriveClient(), folderId)).map(mapDriveFileToReviewDto),
+          id,
+        )
+      : await listCandidateSourceReviewFiles(supabase, getDriveClient, row);
     let filesOut = enriched;
 
     if ((row as { post_type?: string }).post_type === 'carousel' && folderId) {
@@ -76,9 +70,6 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       });
     }
 
-    if (folderId) {
-      warmReviewVideoPosters(drive, filesOut, id, folderId);
-    }
     return NextResponse.json({ files: filesOut });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

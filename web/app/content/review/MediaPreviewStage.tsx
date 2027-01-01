@@ -266,6 +266,7 @@ function MediaGrid({
             <MainMediaPreview
               file={f}
               candidateId={candidateId}
+              fromReviewFolder={Boolean(candidate.review_drive_folder_id)}
               videoRef={i === firstVideoIdx ? videoRef : undefined}
               onRegisterActivateStream={
                 i === firstVideoIdx ? onRegisterActivateStream : undefined

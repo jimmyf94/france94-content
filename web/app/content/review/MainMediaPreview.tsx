@@ -4,11 +4,9 @@ import { useEffect, useState } from 'react';
 
 import { sizedDriveThumbnail } from '@/lib/drive-thumbnail';
 
+import { ReviewVideo } from './ReviewVideo';
+import { reviewSourceUrl } from './reviewMedia';
 import type { ReviewDriveFile } from './types';
-
-function proxySrc(fileId: string, candidateId: string) {
-  return `/api/content-review/drive-file/${encodeURIComponent(fileId)}?candidateId=${encodeURIComponent(candidateId)}`;
-}
 
 function drivePreviewSrc(fileId: string) {
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
@@ -50,23 +48,25 @@ function FallbackTile({ file, compact }: { file: ReviewDriveFile; compact: boole
 export function MainMediaPreview({
   file,
   candidateId,
-  videoRef: _videoRef,
+  videoRef,
+  fromReviewFolder,
   compact = false,
   onRegisterActivateStream,
 }: {
   file: ReviewDriveFile;
   candidateId: string;
+  fromReviewFolder: boolean;
   videoRef?: React.RefObject<HTMLVideoElement | null>;
   compact?: boolean;
-  /** Legacy: spacebar play; videos use Drive embed (no-op). */
   onRegisterActivateStream?: (activate: () => void) => void;
 }) {
-  const proxy = proxySrc(file.id, candidateId);
+  const proxy = reviewSourceUrl(file, candidateId, fromReviewFolder);
   const isImage = file.mimeType.startsWith('image/');
   const isVideo = file.mimeType.startsWith('video/');
   const previewWidth = compact ? 480 : 800;
   const sizedThumb = sizedDriveThumbnail(file.thumbnailLink, previewWidth);
 
+  const [fallbackId, setFallbackId] = useState<string | null>(null);
   const [imgSrc, setImgSrc] = useState<'thumb' | 'proxy' | 'failed'>(
     sizedThumb ? 'thumb' : 'proxy',
   );
@@ -77,9 +77,11 @@ export function MainMediaPreview({
 
   useEffect(() => {
     if (!isVideo || !onRegisterActivateStream) return;
-    onRegisterActivateStream(() => {});
+    onRegisterActivateStream(() => {
+      if (videoRef?.current) void videoRef.current.play().catch(() => undefined);
+    });
     return () => onRegisterActivateStream(() => {});
-  }, [isVideo, onRegisterActivateStream]);
+  }, [isVideo, onRegisterActivateStream, videoRef]);
 
   return (
     <figure className="flex h-full max-h-full w-full max-w-full flex-col items-center justify-center gap-1.5">
@@ -100,17 +102,23 @@ export function MainMediaPreview({
           />
         )}
         {isImage && imgSrc === 'failed' && <FallbackTile file={file} compact={compact} />}
-        {isVideo && file.id && (
+        {isVideo && file.id && (fallbackId === file.id ? (
           <iframe
-            key={`drive-${file.id}`}
+            key={file.id}
             src={drivePreviewSrc(file.id)}
             title={file.name}
+            loading="lazy"
             allow="autoplay"
-            className={`max-h-full max-w-full rounded-lg border-0 ${
-              compact ? 'aspect-square min-h-[8rem] w-full' : 'aspect-video w-full max-w-3xl min-h-[12rem]'
-            }`}
+            className="aspect-square max-h-full w-full max-w-full rounded-lg border-0"
           />
-        )}
+        ) : (
+          <ReviewVideo key={proxy} src={proxy} videoRef={videoRef}
+            preload="none" aria-label={file.name}
+            poster={sizedThumb || file.posterUrl || undefined}
+            className="h-full max-h-full w-full max-w-full rounded-lg bg-black object-contain"
+            onError={() => setFallbackId(file.id)}
+          />
+        ))}
         {isVideo && !file.id && <FallbackTile file={file} compact={compact} />}
         {!isImage && !isVideo && <FallbackTile file={file} compact={compact} />}
       </div>

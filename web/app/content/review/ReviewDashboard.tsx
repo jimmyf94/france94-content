@@ -18,6 +18,7 @@ import { CollapsibleColumnFrame, columnGridWidth } from './CollapsibleColumnFram
 import type { ReviewFilters } from './FilterDrawer';
 import { MobileReviewStack } from './mobile/MobileReviewStack';
 import { ReviewActivityStrip } from './ReviewActivityStrip';
+import { needsReviewSources } from './reviewMedia';
 import { usePublishingScheduleQueue } from '../publishing/usePublishingScheduleQueue';
 import {
   notifyScheduleQueueChanged,
@@ -108,6 +109,17 @@ function mergeSelectedCandidate(row: CandidateListItem, detail: PostCandidate): 
 
 export function ReviewDashboard() {
   const sp = useSearchParams();
+  // Match Tailwind's lg breakpoint. CSS hiding alone still starts both media
+  // trees, Drive players, job polls and video decoders on each device.
+  const [desktop, setDesktop] = useState<boolean | null>(null);
+  const [sourcePanel, setSourcePanel] = useState<string | null>(null);
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 64rem)');
+    const sync = () => setDesktop(query.matches);
+    sync();
+    query.addEventListener('change', sync);
+    return () => query.removeEventListener('change', sync);
+  }, []);
 
   const [filters, setFilters] = useState<ReviewFilters>(() => ({
     postType: sp.get('post_type') ?? '',
@@ -152,7 +164,7 @@ export function ReviewDashboard() {
   const [refreshingReview, setRefreshingReview] = useState(false);
   const [healingLedger, setHealingLedger] = useState(false);
   const [queueThumbnails, setQueueThumbnails] = useState<Record<string, string | null>>({});
-  const thumbFetchGen = useRef(0);
+  const listRequest = useRef<AbortController | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const activatePrimaryVideoStream = useRef<(() => void) | null>(null);
@@ -162,23 +174,12 @@ export function ReviewDashboard() {
   }, []);
 
   useEffect(() => {
-    activatePrimaryVideoStream.current = null;
-  }, [selectedId]);
-
-  const {
-    files: selectedMediaFiles,
-    loading: selectedMediaLoading,
-    error: selectedMediaError,
-  } = useCandidateMedia(selectedId, mediaReloadNonce);
-
-  const selectedMedia = useMemo(
-    () => ({
-      files: selectedMediaFiles,
-      loading: selectedMediaLoading,
-      error: selectedMediaError,
-    }),
-    [selectedMediaFiles, selectedMediaLoading, selectedMediaError],
-  );
+    if (desktop) {
+      setMobileSheet(null);
+      setSourcePanel(null);
+    }
+  }, [desktop]);
+  useEffect(() => { setSourcePanel(null); }, [selectedId]);
 
   useEffect(() => {
     if (publishingQueueNonce === 0) return;
@@ -253,20 +254,21 @@ export function ReviewDashboard() {
   }, [filters, includeBlocked]);
 
   const [candidates, setCandidates] = useState<CandidateListItem[]>([]);
+  const [detailFailedId, setDetailFailedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<PostCandidate | null>(null);
 
   const fetchCandidatesInternal = useCallback(
     async (mode: 'initial' | 'silent') => {
+      listRequest.current?.abort();
+      const request = new AbortController();
+      listRequest.current = request;
       const showLoading = mode === 'initial';
-      if (showLoading) {
-        setLoading(true);
-        setError(null);
-      }
-      if (mode === 'silent') {
-        setRefreshingReview(true);
-      }
+      setLoading(showLoading);
+      setRefreshingReview(!showLoading);
+      setError(null);
       try {
         const res = await fetch(`/api/content-review/candidates?${queryString}`, {
+          signal: request.signal,
           credentials: 'include',
           cache: 'no-store',
         });
@@ -274,6 +276,7 @@ export function ReviewDashboard() {
           res,
         );
         if (!res.ok) throw new Error(json.error || res.statusText);
+        if (request.signal.aborted) return;
         const list = json.candidates ?? [];
         setCandidates(list);
         setDraftNotes((prev) => {
@@ -289,16 +292,15 @@ export function ReviewDashboard() {
         });
         setPublishingQueueNonce((n) => n + 1);
       } catch (e) {
+        if (request.signal.aborted) return;
         setError(e instanceof Error ? e.message : String(e));
         if (showLoading) {
           setCandidates([]);
           setSelectedDetail(null);
         }
       } finally {
-        if (showLoading) {
+        if (!request.signal.aborted) {
           setLoading(false);
-        }
-        if (mode === 'silent') {
           setRefreshingReview(false);
         }
       }
@@ -399,41 +401,8 @@ export function ReviewDashboard() {
 
   useEffect(() => {
     void fetchCandidates();
+    return () => listRequest.current?.abort();
   }, [fetchCandidates]);
-
-  useEffect(() => {
-    if (candidates.length === 0) {
-      setQueueThumbnails({});
-      return;
-    }
-    const gen = ++thumbFetchGen.current;
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const res = await fetch('/api/content-review/candidates/files-bulk', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ids: candidates.map((c) => c.id) }),
-        });
-        const json = await readJsonResponse<{
-          thumbnails?: Record<string, string | null>;
-          error?: string;
-        }>(res);
-        if (!res.ok) throw new Error(json.error || res.statusText);
-        if (cancelled || gen !== thumbFetchGen.current) return;
-        setQueueThumbnails(json.thumbnails ?? {});
-      } catch {
-        if (cancelled || gen !== thumbFetchGen.current) return;
-        /* keep existing thumbnails on failure */
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [candidates, mediaReloadNonce]);
 
   const pipelineCandidateIds = useMemo(
     () => new Set(publishingItems.map((i) => i.post_candidate_id)),
@@ -494,6 +463,33 @@ export function ReviewDashboard() {
     return visibleByTab[activeStatusTab];
   }, [activeStatusTab, publishingItems, candidates, visibleByTab]);
 
+  // Covers are only needed for the open queue and its current status tab.
+  // Depend on IDs rather than note edits, publishing polls or detail saves.
+  const queueOpen = desktop === true ? !shellColumnsCollapsed.inbox : mobileSheet === 'queue';
+  const thumbnailIds = queueOpen && activeStatusTab !== 'publishing'
+    ? visible.map(c => c.id).join(',') : '';
+  useEffect(() => {
+    if (!thumbnailIds) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void (async () => {
+      const ids = thumbnailIds.split(',');
+      for (let i = 0; i < ids.length && !signal.aborted; i += 40) {
+        try {
+          const res = await fetch('/api/content-review/candidates/files-bulk', {
+            method: 'POST', credentials: 'include', signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: ids.slice(i, i + 40) }),
+          });
+          if (!res.ok) return;
+          const json = await readJsonResponse<{ thumbnails?: Record<string, string | null> }>(res);
+          if (!signal.aborted) setQueueThumbnails(prev => ({ ...prev, ...json.thumbnails }));
+        } catch { return; } // Retain already loaded covers.
+      }
+    })();
+    return () => controller.abort();
+  }, [thumbnailIds, mediaReloadNonce]);
+
   // Keep selection valid for the current tab.
   useEffect(() => {
     if (activeStatusTab === 'publishing') {
@@ -521,24 +517,28 @@ export function ReviewDashboard() {
       setSelectedDetail(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     void (async () => {
       try {
         const res = await fetch(`/api/content-review/candidates/${selectedId}`, {
-          credentials: 'include',
+          credentials: 'include', signal: controller.signal,
           cache: 'no-store',
         });
         const json = await readJsonResponse<{ candidate?: PostCandidate; error?: string }>(res);
         if (!res.ok) throw new Error(json.error || res.statusText);
-        if (!cancelled && json.candidate?.id === selectedId) {
+        if (!controller.signal.aborted && json.candidate?.id === selectedId) {
           setSelectedDetail(json.candidate);
+          setDetailFailedId(null);
         }
       } catch {
-        if (!cancelled) setSelectedDetail(null);
+        if (!controller.signal.aborted) {
+          setSelectedDetail(null);
+          setDetailFailedId(selectedId);
+        }
       }
     })();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedId]);
 
@@ -551,6 +551,13 @@ export function ReviewDashboard() {
     }
     return listRowToFallbackPostCandidate(row);
   }, [candidates, selectedId, selectedDetail]);
+
+  const showSources = !!selected && sourcePanel === selected.id;
+  const needsFiles = needsReviewSources(selected, {
+    desktop, showSources,
+    detailReady: selectedDetail?.id === selectedId || detailFailedId === selectedId,
+  });
+  const selectedMedia = useCandidateMedia(needsFiles ? selectedId : null, mediaReloadNonce);
 
   const handleCandidateUpdated = useCallback((c: PostCandidate) => {
     setCandidates((prev) => prev.map((x) => (x.id === c.id ? toCandidateListItem(c) : x)));
@@ -1124,9 +1131,9 @@ export function ReviewDashboard() {
 
       <ReviewActivityStrip state={activityState} />
 
-      {/* Desktop operator cockpit */}
+      {desktop === null ? null : desktop ? (
       <div
-        className="hidden min-h-0 flex-1 lg:grid"
+        className="grid min-h-0 flex-1"
         style={{ gridTemplateColumns: desktopGridTemplate }}
       >
         <CollapsibleColumnFrame
@@ -1218,9 +1225,11 @@ export function ReviewDashboard() {
         </CollapsibleColumnFrame>
       </div>
 
-      {/* Mobile stack */}
-      <div className="flex min-h-0 flex-1 flex-col lg:hidden">
+      ) : (
+      <div className="flex min-h-0 flex-1 flex-col">
         <MobileReviewStack
+          showSources={showSources}
+          onToggleSources={() => setSourcePanel(showSources ? null : selectedId)}
           queueCandidates={visible}
           counts={counts}
           activeStatusTab={activeStatusTab}
@@ -1266,6 +1275,7 @@ export function ReviewDashboard() {
         />
       </div>
 
+      )}
       <Toast toast={toast} onDone={() => setToast(null)} />
     </div>
   );

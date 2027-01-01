@@ -13,7 +13,7 @@ export async function fetchDriveThumbnailJpeg(
   if (!url) return null;
 
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
     const raw = Buffer.from(await res.arrayBuffer());
     if (raw.length === 0) return null;
@@ -25,7 +25,7 @@ export async function fetchDriveThumbnailJpeg(
         fit: 'inside',
         withoutEnlargement: true,
       })
-      .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
+      .jpeg({ quality: JPEG_QUALITY })
       .toBuffer();
 
     return jpeg.length > 0 ? jpeg : null;

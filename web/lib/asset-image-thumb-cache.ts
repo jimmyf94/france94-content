@@ -1,6 +1,9 @@
 import type { drive_v3 } from 'googleapis';
 
 import { fetchDriveFileMedia } from '@fr94/drive-media-download';
+import { getDriveFileThumbnailLink } from '@fr94/review-folder-thumbnail';
+import { fetchDriveThumbnailJpeg } from '@/lib/fetch-drive-thumbnail-jpeg';
+import { singleFlightPoster, withPosterGenerationSlot } from '@/lib/poster-generation-limiter';
 
 import sharp from 'sharp';
 
@@ -52,6 +55,16 @@ export async function generateAssetImageThumb(
   const cached = getCachedAssetImageThumb(assetId);
   if (cached) return cached;
 
+  return singleFlightPoster('asset-image:' + assetId, async () => {
+    const link = await getDriveFileThumbnailLink(drive, driveFileId);
+    const preview = link ? await fetchDriveThumbnailJpeg(link, THUMB_MAX_WIDTH) : null;
+    const jpeg = preview ?? await withPosterGenerationSlot(() => resizeOriginal(drive, driveFileId));
+    if (jpeg?.length) setCachedAssetImageThumb(assetId, jpeg);
+    return jpeg;
+  });
+}
+
+async function resizeOriginal(drive: drive_v3.Drive, driveFileId: string): Promise<Buffer | null> {
   try {
     const buffer = await fetchDriveFileMedia(drive, driveFileId, maxThumbDownloadBytes());
     const jpeg = await sharp(buffer)
@@ -64,11 +77,7 @@ export async function generateAssetImageThumb(
       .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
       .toBuffer();
 
-    if (jpeg.length > 0) {
-      setCachedAssetImageThumb(assetId, jpeg);
-      return jpeg;
-    }
-    return null;
+    return jpeg.length ? jpeg : null;
   } catch {
     return null;
   }
